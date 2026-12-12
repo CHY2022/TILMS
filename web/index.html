@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="icon" id="appFavicon" href="data:,">
+<title>检测机构检测台账管理系统</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ============ 登录 ============ -->
+<div id="loginView" class="login-wrap">
+  <div class="login-card">
+    <div class="login-brand">
+      <div class="logo" id="loginLogo">检</div>
+      <h1 id="loginTitle">检测机构检测台账管理系统</h1>
+      <p id="loginOrg">建设工程质量检测 · 台账数字化管理</p>
+    </div>
+    <form id="loginForm" class="login-form" autocomplete="on">
+      <label class="fld">
+        <span>用户名</span>
+        <input type="text" id="loginUser" autocomplete="username" placeholder="请输入用户名" required>
+      </label>
+      <label class="fld">
+        <span>密码</span>
+        <input type="password" id="loginPass" autocomplete="current-password" placeholder="请输入密码" required>
+      </label>
+      <div id="loginError" class="login-error hidden"></div>
+      <button type="submit" id="loginBtn" class="btn btn-primary btn-block">登 录</button>
+      <div class="login-tip">
+        <b>初始账号</b>：管理员 admin / admin123　·　员工 staff / 123456<br>
+        首次登录后请在「系统设置 → 修改密码」中修改默认密码。
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ============ 主界面 ============ -->
+<div id="mainView" class="layout hidden">
+  <aside class="sidebar" id="sidebar">
+    <div class="side-brand">
+      <span class="logo-sm" id="sideLogo">检</span>
+      <span id="sideTitle">台账管理系统</span>
+    </div>
+    <nav id="sideNav" class="side-nav"></nav>
+    <div class="side-foot">
+      <div id="sideUser" class="side-user"></div>
+      <button class="btn btn-outline btn-sm btn-block" id="btnLogout"><span class="ico">⏻</span><span class="txt">退出登录</span></button>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <button class="btn-icon" id="btnCollapse" title="折叠侧栏">⇤</button>
+      <button class="btn-icon only-mobile" id="btnMenu">☰</button>
+      <div id="pageTitle" class="page-title">工作台</div>
+      <div class="topbar-right">
+        <span id="todayLabel" class="today"></span>
+        <span id="userChip" class="user-chip"></span>
+      </div>
+    </header>
+    <section id="content" class="content"></section>
+  </div>
+</div>
+
+<div id="modalRoot"></div>
+<div id="toastRoot" class="toast-root"></div>
+<input type="file" id="hiddenFile" class="hidden">
+
+<script src="app.js"></script>
+</body>
+</html>
