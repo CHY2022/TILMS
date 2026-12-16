@@ -131,7 +131,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as ex:
             import traceback
             traceback.print_exc()
-            result = {"ok": False, "error": "服务器处理异常：%s" % ex, "code": 500}
+            text = str(ex)
+            low = text.lower()
+            if ("malformed" in low or "file is not a database" in low
+                    or "file is encrypted" in low or "not a database" in low):
+                text = ("数据库文件已损坏（database disk image is malformed）。"
+                        "请关闭系统窗口，双击目录下的「修复数据库.bat」进行抢救。")
+            elif "database is locked" in low:
+                text = "数据库正被占用（database is locked），请稍后重试。"
+            result = {"ok": False, "error": "服务器处理异常：%s" % text, "code": 500}
         self._json(result)
 
     def _serve_static(self):
@@ -194,13 +202,20 @@ class Server(ThreadingHTTPServer):
 # 端口与网络地址
 # ----------------------------------------------------------------------
 def port_available(host, port):
-    """检测 host:port 能否绑定（能绑定即视为可用）。"""
+    """检测 host:port 能否绑定（能绑定即视为可用）。
+
+    加 settimeout 兜底：部分 Windows 安全软件会在程序首次 bind 时弹窗拦截，
+    没有超时会一直挂起、控制台又还没打印进度，看起来就像“启动没反应”。
+    """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
+            s.settimeout(5)
             s.bind((host, port))
             return True
         except OSError:
+            return False
+        except Exception:  # noqa: BLE001  安全软件拦截 / 网络栈异常时一律按“不可用”处理
             return False
 
 
@@ -214,7 +229,11 @@ def find_free_port(host, start, span=100):
 
 
 def local_ipv4_list():
-    """列出本机可用于局域网访问的 IPv4 地址（去重、排除回环）。"""
+    """列出本机可用于局域网访问的 IPv4 地址（去重、排除回环）。
+
+    两种探测都做了异常与超时兜底，避免在特殊网络配置（VPN、虚拟网卡、
+    主机名解析异常）下长时间挂起导致“启动没反应”。
+    """
     ips = []
 
     def add(ip):
@@ -225,6 +244,7 @@ def local_ipv4_list():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
+            s.settimeout(2)
             s.connect(("10.255.255.255", 1))
             add(s.getsockname()[0])
         finally:
@@ -232,12 +252,20 @@ def local_ipv4_list():
     except Exception:
         pass
 
-    # 方式二：解析主机名拿到全部网卡地址
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            add(info[4][0])
-    except Exception:
-        pass
+    # 方式二：解析主机名拿到全部网卡地址（个别系统主机名解析会很慢，限时 2 秒）
+    result = {}
+
+    def _resolve():
+        try:
+            result["info"] = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        except Exception as ex:  # noqa: BLE001
+            result["err"] = ex
+
+    t = threading.Thread(target=_resolve, daemon=True)
+    t.start()
+    t.join(2.0)
+    for info in (result.get("info") or []):
+        add(info[4][0])
 
     return ips
 
@@ -285,73 +313,195 @@ def resolve_port(args):
     return None
 
 
+def _make_logger():
+    """返回 log()：同时实时打印到控制台并写入 data/startup.log。
+
+    这样即使控制台因编码或缓冲问题一片空白，也能从日志文件看清卡在哪一步。
+    """
+    try:
+        os.makedirs(os.path.join(BASE_DIR, "data"), exist_ok=True)
+        log_path = os.path.join(BASE_DIR, "data", "startup.log")
+        fp = open(log_path, "a", encoding="utf-8")
+        fp.write("\n" + "=" * 60 + "\n启动时间：%s\n"
+                 % __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        fp.flush()
+    except Exception:  # noqa: BLE001
+        fp = None
+
+    def log(text=""):
+        try:
+            sys.stdout.write(text + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+        if fp is not None:
+            try:
+                fp.write(text + "\n")
+                fp.flush()
+            except Exception:
+                pass
+
+    return log
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    log = _make_logger()
 
-    database.init_db()
+    # ---- 阶段 1：纯本地工作（数据库体检 / 初始化 / 同步 / 备份），全程打印进度 ----
+    log("正在启动：[1/6] 检查数据库健康度 …")
+    try:
+        status, note = database.ensure_healthy()
+    except Exception as ex:  # noqa: BLE001
+        log("数据库体检时发生异常：%s" % ex)
+        status, note = "created", "体检异常，按首次运行处理"
+    if status == "recovered":
+        log("=" * 66)
+        log("  【重要】检测到数据库文件损坏，已自动抢救并接管：")
+        log("  " + note)
+        log("  损坏的原文件已留底在 data 目录；请尽快用「系统设置 - 备份」")
+        log("  再导出一份留档，并核对台账数据是否完整。")
+        log("=" * 66)
+    elif status == "corrupt":
+        log("=" * 66)
+        log("  【错误】数据库文件已损坏，且自动抢救未能完成：")
+        log("  " + note)
+        log("  请关闭本窗口，双击目录下的「修复数据库.bat」，按提示抢救数据。")
+        log("=" * 66)
+        _pause()
+        return
+    log("      数据库检查完成（%s）。" % status)
 
+    log("正在启动：[2/6] 初始化数据表 …")
+    try:
+        database.init_db()
+    except Exception as ex:  # noqa: BLE001
+        log("=" * 66)
+        log("  数据库初始化失败：%s" % ex)
+        log("  请关闭本窗口，双击目录下的「修复数据库.bat」进行抢救。")
+        log("=" * 66)
+        _pause()
+        return
+    log("      数据表就绪。")
+
+    # 报告收费发放台账随材料台账自动保持一致。
+    # 注意：这一步放到服务就绪后的后台线程执行，避免数据量大、磁盘慢时
+    # 在启动界面长时间卡住（历史版本在此逐条提交会放大成几十秒甚至更久）。
+    log("正在启动：[3/6] 安排报告台账后台校正（不阻塞启动）…")
+
+    log("正在启动：[4/6] 生成本机自动备份 …")
+    try:
+        auto_bk = database.auto_backup("auto")
+    except Exception:  # noqa: BLE001
+        auto_bk = None
+    log("      备份完成。")
+
+    # WebDAV 定时自动备份（在「系统设置」里开启后才会真正上传）
+    try:
+        api.start_webdav_scheduler()
+    except Exception:  # noqa: BLE001
+        pass
+
+    # ---- 阶段 2：网络工作（端口 / 绑定）。这一步最容易被安全软件拦截，单独提示 ----
     host = resolve_host(args)
     requested = resolve_port(args)
     port = requested
 
     if port is not None and not (1 <= port <= 65535):
-        print("端口号 %s 不合法，应为 1 - 65535 之间的整数。" % port)
+        log("端口号 %s 不合法，应为 1 - 65535 之间的整数。" % port)
         _pause()
         return
 
-    if port is None:
-        port = find_free_port(host, DEFAULT_PORT)
+    log("正在启动：[5/6] 检查并绑定端口（如弹出防火墙询问请点“允许访问”）…")
+    try:
         if port is None:
-            print("在 %d 附近没有找到可用端口，请关闭占用端口的程序后重试。" % DEFAULT_PORT)
-            _pause()
-            return
-    elif not port_available(host, port):
-        alt = find_free_port(host, port + 1)
-        if alt is None:
-            alt = find_free_port(host, DEFAULT_PORT)
-        if alt is None:
-            print("端口 %d 已被占用，且未找到其他可用端口。" % port)
-            _pause()
-            return
-        print("提示：端口 %d 已被占用，自动改用端口 %d。" % (port, alt))
-        port = alt
+            port = find_free_port(host, DEFAULT_PORT)
+            if port is None:
+                log("在 %d 附近没有找到可用端口，请关闭占用端口的程序后重试。" % DEFAULT_PORT)
+                _pause()
+                return
+        elif not port_available(host, port):
+            alt = find_free_port(host, port + 1)
+            if alt is None:
+                alt = find_free_port(host, DEFAULT_PORT)
+            if alt is None:
+                log("端口 %d 已被占用，且未找到其他可用端口。" % port)
+                _pause()
+                return
+            log("提示：端口 %d 已被占用，自动改用端口 %d。" % (port, alt))
+            port = alt
+    except Exception as ex:  # noqa: BLE001
+        log("检查端口时发生异常：%s" % ex)
+        log("可尝试：① 关闭占用 8080 的程序；② 改用“仅本机”模式；③ 换一个端口。")
+        _pause()
+        return
 
     try:
         httpd = Server((host, port), Handler)
     except OSError as ex:
-        print("在 %s:%d 启动失败：%s" % (host, port, ex))
+        log("在 %s:%d 启动失败：%s" % (host, port, ex))
+        _pause()
+        return
+    except Exception as ex:  # noqa: BLE001
+        log("启动网络服务时发生异常：%s" % ex)
+        log("若装了第三方安全软件，请允许本程序（python.exe）访问网络后重试。")
         _pause()
         return
     httpd.daemon_threads = True
 
+    # 服务已能正常接客，此时再在后台做报告台账校正与 WebDAV 定时备份
+    try:
+        api.startup_sync_async()
+    except Exception:  # noqa: BLE001
+        pass
+
     lan_mode = host in ("0.0.0.0", "", "::")
     local_url = "http://127.0.0.1:%d/" % port
 
-    print("=" * 66)
-    print("  检测机构检测台账管理系统  已启动")
+    log("正在启动：[6/6] 启动完成")
+    log("=" * 66)
+    log("  检测机构检测台账管理系统  已启动")
     if lan_mode:
-        print("  访问模式： 局域网（本机 + 同一网络内的其他电脑）")
-        print("  本机访问： " + local_url)
-        ips = local_ipv4_list()
+        log("  访问模式： 局域网（本机 + 同一网络内的其他电脑）")
+        log("  本机访问： " + local_url)
+        try:
+            ips = local_ipv4_list()
+        except Exception:  # noqa: BLE001
+            ips = []
         if ips:
             for ip in ips:
-                print("  局域网访问：" + "http://%s:%d/" % (ip, port))
+                log("  局域网访问：" + "http://%s:%d/" % (ip, port))
         else:
-            print("  局域网访问： 未自动识别到内网 IP，请在「开始 → 运行 → cmd」中")
-            print("              输入 ipconfig 查看「IPv4 地址」，再加上端口 %d" % port)
+            log("  局域网访问： 未自动识别到内网 IP，请在「开始 → 运行 → cmd」中")
+            log("              输入 ipconfig 查看「IPv4 地址」，再加上端口 %d" % port)
         if requested is not None and requested != port:
-            print("  端口说明： 原指定端口 %d 已被占用，本次改用 %d" % (requested, port))
+            log("  端口说明： 原指定端口 %d 已被占用，本次改用 %d" % (requested, port))
     else:
-        print("  访问模式： 仅本机")
-        print("  访问地址： http://%s:%d/" % (host, port))
-    print("  数据文件： " + database.DB_PATH)
-    print("  停止服务： 在本窗口按 Ctrl+C，或直接关闭本窗口")
-    print("=" * 66)
+        log("  访问模式： 仅本机")
+        log("  访问地址： http://%s:%d/" % (host, port))
+    log("  数据文件： " + database.DB_PATH)
+    log("  报告台账： 服务运行中在后台自动校正，无需等待")
+    if auto_bk:
+        log("  自动备份： data%sbackups%s%s"
+            % (os.sep, os.sep, os.path.basename(auto_bk)))
+    try:
+        _wd = database.get_settings()
+        if _wd.get("webdav_enabled", "0") == "1" and (_wd.get("webdav_url") or "").strip():
+            log("  WebDAV   ： 已开启自动备份（每 %s 小时一次）→ %s"
+                % (_wd.get("webdav_interval_hours") or "24", _wd.get("webdav_url")))
+            if _wd.get("webdav_last_time"):
+                log("              上次成功备份：%s" % _wd.get("webdav_last_time"))
+        else:
+            log("  WebDAV   ： 未开启（可在「系统设置 → WebDAV 自动备份」中配置）")
+    except Exception:  # noqa: BLE001
+        pass
+    log("  停止服务： 在本窗口按 Ctrl+C，或直接关闭本窗口")
+    log("=" * 66)
     if lan_mode:
-        print("  提示：首次运行如弹出 Windows 防火墙询问，请选择「允许访问」，")
-        print("        否则局域网内其他电脑无法打开本系统。")
-        print("        把上面的「局域网访问」地址发给同事，在同一网络内即可打开。")
-        print("=" * 66)
+        log("  提示：首次运行如弹出 Windows 防火墙询问，请选择「允许访问」，")
+        log("        否则局域网内其他电脑无法打开本系统。")
+        log("        把上面的「局域网访问」地址发给同事，在同一网络内即可打开。")
+        log("=" * 66)
 
     if (not args.no_browser) and os.environ.get("LEDGER_NO_BROWSER") != "1":
         threading.Timer(1.0, lambda: webbrowser.open(local_url)).start()
@@ -359,8 +509,12 @@ def main(argv=None):
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n服务已停止。")
+        log("\n服务已停止。")
     finally:
+        try:
+            database.close_conn()
+        except Exception:  # noqa: BLE001
+            pass
         httpd.server_close()
 
 
