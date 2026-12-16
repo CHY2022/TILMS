@@ -7,9 +7,12 @@ import json
 import re
 import secrets
 import threading
+import time
 from datetime import datetime, timedelta
 
 from . import database as db
+from . import webdav
+from . import license as lic
 from .xlsx_lite import xlsx_bytes, read_xlsx_bytes
 
 TABLE_LABELS = {
@@ -28,6 +31,17 @@ DERIVED_TABLES = {"reports"}
 
 # 用户岗位角色（材料台账中人员类项目的候选值来源）
 DUTIES = ["样品接收/受理人", "样品领取/试验人", "处置批准人", "已检样品处置人"]
+
+# 登录角色：管理员（全部权限）、员工（录入与查询）、员工（查询，只读）
+ROLES = ("admin", "staff", "viewer")
+ROLE_LABELS = {"admin": "管理员（全部权限）",
+               "staff": "员工（录入与查询）",
+               "viewer": "员工（查询）"}
+
+# 试用到期 / 年费到期后仍然放行的接口（登录、退出、查看与提交注册码）
+# 试用到期 / 年费到期后仍然放行的接口（登录、退出、查看与提交注册码、导出与模板下载）
+LICENSE_OPEN_PATHS = {"/api/login", "/api/logout", "/api/license", "/api/license/activate",
+                      "/api/records/export", "/api/records/template"}
 
 PUBLIC_PATHS = {"/api/login", "/api/brand"}
 
@@ -79,6 +93,95 @@ def _is_admin(ctx):
 
 def _passcode_ok(pc):
     return str(pc or "").strip() == datetime.now().strftime("%Y%m%d")
+
+
+def _is_viewer(ctx):
+    """是否为「员工（查询）」角色（只读）。"""
+    return bool(ctx.user and ctx.user.get("role") == "viewer")
+
+
+def _can_edit(ctx):
+    """是否有权增删改台账数据：管理员与员工可以，员工（查询）只读。"""
+    return bool(ctx.user and ctx.user.get("role") in ("admin", "staff"))
+
+
+def _viewer_denied():
+    return err("当前账号为「员工（查询）」，仅可查看与导出台账，不能新增、修改或删除", 403)
+
+
+# --------------------------------------------------------------------------
+# 系统注册（授权）状态
+# --------------------------------------------------------------------------
+_LIC_CACHE = {"t": 0.0, "v": False}
+
+
+def _license_state():
+    """汇总当前注册 / 试用状态，供前端与写操作拦截共用。"""
+    s = db.get_settings()
+    today = datetime.now().date()
+    install = lic.to_date(s.get("install_date")) or today
+    trial_left = lic.days_between(today, install + timedelta(days=lic.TRIAL_DAYS))
+    kind = str(s.get("reg_kind") or "").strip().upper()
+    registered = bool(str(s.get("reg_code") or "").strip()) and kind in ("A", "P")
+    reg_org = s.get("reg_org") or ""
+    expire_txt = s.get("reg_expire") or ""
+
+    if registered and kind == "P":
+        expire_date, expire_days, expired = None, -1, False
+    elif registered:
+        expire_date = lic.to_date(expire_txt)
+        expire_days = lic.days_between(today, expire_date) if expire_date else -1
+        expired = bool(not expire_date or expire_date < today)
+    else:
+        expire_date, expire_days, expired = None, 0, trial_left <= 0
+
+    if registered and kind == "P":
+        msg = "已注册（永久有效）"
+    elif registered and not expired:
+        msg = "已注册（按年注册），有效期至 %s，剩余 %d 天" % (lic.fmt_date(expire_txt), expire_days)
+    elif registered:
+        msg = "按年注册已到期（有效期至 %s），请输入新的注册码续期" % lic.fmt_date(expire_txt)
+    elif not expired:
+        msg = "未注册，试用中（免费试用 %d 天，剩余 %d 天）" % (lic.TRIAL_DAYS, max(0, trial_left))
+    else:
+        msg = "试用期已结束，请完成系统注册后继续使用"
+
+    return {
+        "registered": registered,
+        "locked": registered,               # 注册后机构名称锁定，不可再修改
+        "org": reg_org,
+        "kind": kind,
+        "kind_label": {"A": "按年注册", "P": "永久注册"}.get(kind, ""),
+        "expire": lic.fmt_date(expire_txt) if (registered and kind == "A") else "",
+        "expire_days": expire_days,
+        "registered_at": s.get("reg_at") or "",
+        "install_date": install.strftime("%Y-%m-%d"),
+        "trial_days": lic.TRIAL_DAYS,
+        "trial_left": max(0, trial_left),
+        "expired": bool(expired),
+        "message": msg,
+    }
+
+
+def _license_expired():
+    """是否已超出试用期 / 注册有效期（结果缓存 5 秒，避免每个写操作都查库）。"""
+    now = time.time()
+    if now - _LIC_CACHE["t"] < 5:
+        return _LIC_CACHE["v"]
+    try:
+        v = bool(_license_state()["expired"])
+    except Exception:  # noqa: BLE001
+        v = False
+    _LIC_CACHE["t"], _LIC_CACHE["v"] = now, v
+    return v
+
+
+def _sync_last_state():
+    """上一次同步（含启动校正）的结果，用于台账页显示「上次同步」。"""
+    return {
+        "time": db.get_setting("sync_last_time", ""),
+        "result": db.get_setting("sync_last_result", ""),
+    }
 
 
 def _str(v, default=""):
@@ -223,6 +326,11 @@ def api_init(ctx):
         "table_labels": TABLE_LABELS,
         "duties": DUTIES,
         "duty_users": _duty_users(),
+        "backup_remind": _backup_remind_state(ctx),
+        "webdav": _webdav_state(),
+        "license": _license_state(),
+        "sync_last": _sync_last_state(),
+        "role_labels": ROLE_LABELS,
     })
 
 
@@ -263,9 +371,30 @@ def api_save_settings(ctx):
     data = ctx.body.get("settings") or {}
     if not isinstance(data, dict):
         return err("参数格式不正确")
+    # 系统注册信息只能通过「系统注册」流程写入，不允许在设置里直接改
+    for k in list(data.keys()):
+        if str(k) in db.LICENSE_KEYS or str(k).startswith("reg_"):
+            return err("系统注册信息不允许直接修改，请在「系统注册」处输入注册码完成注册")
+    # 一旦完成注册，机构名称即与注册码绑定，不能再改动（否则注册码会失效）
+    if "org_name" in data:
+        st = _license_state()
+        if st["registered"] and lic.norm_org(data.get("org_name")) != lic.norm_org(st["org"]):
+            return err("机构名称已与系统注册信息绑定（%s），注册后不可修改" % st["org"])
     for k, v in data.items():
-        db.set_setting(str(k), v)
-    db.log(ctx.user["username"], "修改系统设置", ",".join(data.keys()))
+        k = str(k)
+        if k == "webdav_pass":
+            # WebDAV 密码不回传前端：留空表示不修改；填 __CLEAR__ 表示清空
+            if str(v) == "__CLEAR__":
+                db.set_setting("webdav_pass", "")
+            elif str(v or "").strip() == "":
+                continue
+            else:
+                db.set_setting("webdav_pass", v)
+            continue
+        if k in ("webdav_last_time", "webdav_last_result"):
+            continue                     # 这两个由备份流程自己维护
+        db.set_setting(k, v)
+    db.log(ctx.user["username"], "修改系统设置", ",".join(str(k) for k in data.keys()))
     return ok({"settings": db.get_settings()})
 
 
@@ -290,7 +419,7 @@ def api_user_create(ctx):
         return err("用户名只能包含字母、数字、下划线等，长度 2-32 位")
     if db.query("SELECT 1 FROM users WHERE username=?", (username,), one=True):
         return err("该用户名已存在")
-    role = ctx.body.get("role") if ctx.body.get("role") in ("admin", "staff") else "staff"
+    role = ctx.body.get("role") if ctx.body.get("role") in ROLES else "staff"
     duty = _str(ctx.body.get("duty"))
     if duty and duty not in DUTIES:
         return err("岗位角色只能选择：%s" % "、".join(DUTIES))
@@ -314,13 +443,15 @@ def api_user_update(ctx):
     # 未提交的字段保持原值（前端「重置密码」「单独改岗位」等场景只提交部分字段）
     real_name = _str(ctx.body.get("real_name")) if "real_name" in ctx.body else row["real_name"]
     phone = _str(ctx.body.get("phone")) if "phone" in ctx.body else row["phone"]
-    role = ctx.body.get("role") if ctx.body.get("role") in ("admin", "staff") else row["role"]
+    role = ctx.body.get("role") if ctx.body.get("role") in ROLES else row["role"]
     enabled = 1 if ctx.body.get("enabled", row["enabled"]) else 0
-    if row["role"] == "admin" and role != "admin":
-        cnt = db.query("SELECT COUNT(*) c FROM users WHERE role='admin' AND enabled=1",
-                       one=True)["c"]
-        if cnt <= 1:
-            return err("系统必须保留至少一名启用状态的管理员")
+    # 任何修改都不允许导致系统里没有启用状态的管理员
+    if not enabled or role != "admin":
+        cnt = db.query(
+            "SELECT COUNT(*) c FROM users WHERE role='admin' AND enabled=1 AND id<>?",
+            (uid,), one=True)["c"]
+        if cnt == 0:
+            return err("系统必须始终保留至少一名启用状态的管理员，该操作会导致无管理员可用，已阻止")
     if uid == ctx.user["id"] and not enabled:
         return err("不能停用当前登录账号")
     duty = row["duty"] or ""
@@ -445,7 +576,8 @@ def api_category_add(ctx):
     db.execute("INSERT INTO categories(name,code,sort_order,enabled) VALUES(?,?,?,1)",
                (name, code, mx + 10))
     db.log(ctx.user["username"], "新增材料类别", name)
-    return ok()
+    reclassified = _auto_reclassify_empty(ctx.user["username"]) if code else 0
+    return ok({"reclassified": reclassified})
 
 
 @route("PUT", r"/api/categories/(?P<cid>\d+)")
@@ -470,7 +602,9 @@ def api_category_update(ctx):
     db.execute("UPDATE categories SET name=?,code=?,enabled=? WHERE id=?",
                (name, code, enabled, cid))
     db.log(ctx.user["username"], "修改材料类别", row["name"])
-    return ok()
+    # 补改 / 新增代码后，自动把历史上空类的记录按委托编号归位，避免「选该类别没有数据」
+    reclassified = _auto_reclassify_empty(ctx.user["username"]) if code else 0
+    return ok({"reclassified": reclassified})
 
 
 @route("DELETE", r"/api/categories/(?P<cid>\d+)")
@@ -488,6 +622,165 @@ def api_category_delete(ctx):
     db.execute("DELETE FROM categories WHERE id=?", (cid,))
     db.log(ctx.user["username"], "删除材料类别", row["name"])
     return ok()
+
+
+@route("POST", r"/api/categories/reclassify")
+def api_category_reclassify(ctx):
+    """按委托编号中的类别代码，重新归类材料台账记录，并同步报告台账。
+
+    用于：早期类别代码被清空 / 补改代码后，已导入但 category 为空（或归类错误）
+    的历史记录重新归位。
+      - scope=missing（默认）：只处理当前 category 为空、但能从委托编号推断出类别的记录；
+      - scope=all：对全部材料记录按委托编号重算类别（会覆盖原类别）。
+    可选 year 限定年份；推断不出类别的记录保持原样（missing 模式下仍为空）。
+    """
+    if not _is_admin(ctx):
+        return err("仅管理员可执行重新归类", 403)
+    scope = _str(ctx.body.get("scope"), "missing")
+    year = _int(ctx.body.get("year")) or None
+    code_map = _category_code_map()
+    if not code_map:
+        return err("当前还没有任何类别设置了类别代码，请先在材料类别中维护代码")
+
+    def _do(conn):
+        where = "table_key='materials'"
+        args = []
+        if year:
+            where += " AND year=?"
+            args.append(year)
+        if scope != "all":
+            where += " AND (category IS NULL OR category='')"
+        rows = conn.execute(
+            "SELECT id,year,category,data FROM records WHERE " + where, args
+        ).fetchall()
+        scanned = len(rows)
+        updated = 0
+        still_missing = 0
+        rep_args = []
+        for r in rows:
+            try:
+                d = json.loads(r["data"] or "{}")
+            except Exception:
+                d = {}
+            new_cat = _pick_category_by_code(d.get("entrust_no"), code_map)
+            if not new_cat:
+                if scope != "all" and not (r["category"] or ""):
+                    still_missing += 1
+                continue
+            if str(r["category"] or "") != str(new_cat):
+                conn.execute("UPDATE records SET category=? WHERE id=?",
+                             (new_cat, r["id"]))
+                rep_args.append((new_cat, r["year"], r["id"]))
+                updated += 1
+        # 同步报告台账的类别（按同一条材料记录 id 无法对应，改按同步键对齐）
+        if rep_args:
+            mats = conn.execute(
+                "SELECT data,category,year FROM records WHERE table_key='materials'"
+            ).fetchall()
+            cat_by_key = {}
+            for m in mats:
+                try:
+                    md = json.loads(m["data"] or "{}")
+                except Exception:
+                    continue
+                k = (str(md.get("entrust_no", "")).strip(),
+                     str(md.get("sample_no", "")).strip())
+                if k[0] or k[1]:
+                    cat_by_key[k] = (m["category"], m["year"])
+            reps = conn.execute(
+                "SELECT id,data,category,year FROM records WHERE table_key='reports'"
+            ).fetchall()
+            for rp in reps:
+                try:
+                    rd = json.loads(rp["data"] or "{}")
+                except Exception:
+                    continue
+                k = (str(rd.get("entrust_no", "")).strip(),
+                     str(rd.get("sample_no", "")).strip())
+                tgt = cat_by_key.get(k)
+                if tgt and (str(rp["category"] or "") != str(tgt[0] or "")
+                            or int(rp["year"] or 0) != int(tgt[1] or 0)):
+                    conn.execute(
+                        "UPDATE records SET category=?,year=? WHERE id=?",
+                        (tgt[0], tgt[1], rp["id"]))
+        return {"scanned": scanned, "updated": updated, "still_missing": still_missing}
+
+    info = db.transaction(_do)
+    db.log(ctx.user["username"], "重新归类材料台账",
+           "扫描 %d 条，归类 %d 条" % (info["scanned"], info["updated"]))
+    return ok(info)
+
+
+def _align_reports_category(conn):
+    """按「委托编号+样品编号」把报告台账记录的类别 / 年份与材料台账对齐。"""
+    mats = conn.execute(
+        "SELECT data,category,year FROM records WHERE table_key='materials'"
+    ).fetchall()
+    cat_by_key = {}
+    for m in mats:
+        try:
+            md = json.loads(m["data"] or "{}")
+        except Exception:
+            continue
+        k = (str(md.get("entrust_no", "")).strip(),
+             str(md.get("sample_no", "")).strip())
+        if k[0] or k[1]:
+            cat_by_key[k] = (m["category"], m["year"])
+    reps = conn.execute(
+        "SELECT id,data,category,year FROM records WHERE table_key='reports'"
+    ).fetchall()
+    n = 0
+    for rp in reps:
+        try:
+            rd = json.loads(rp["data"] or "{}")
+        except Exception:
+            continue
+        k = (str(rd.get("entrust_no", "")).strip(),
+             str(rd.get("sample_no", "")).strip())
+        tgt = cat_by_key.get(k)
+        if tgt and (str(rp["category"] or "") != str(tgt[0] or "")
+                    or int(rp["year"] or 0) != int(tgt[1] or 0)):
+            conn.execute("UPDATE records SET category=?,year=? WHERE id=?",
+                         (tgt[0], tgt[1], rp["id"]))
+            n += 1
+    return n
+
+
+def _auto_reclassify_empty(actor):
+    """类别代码新增 / 修改后自动执行：把「类别为空、但能按委托编号识别出类别」
+    的材料台账记录归位，并同步报告台账类别 / 年份。
+
+    只补空类，不改动已正确归类的记录，因此不会误伤用户手动选择的类别。
+    返回新归类的材料记录条数。
+    """
+    code_map = _category_code_map()
+    if not code_map:
+        return 0
+
+    def _do(conn):
+        rows = conn.execute(
+            "SELECT id,data FROM records WHERE table_key='materials'"
+            " AND (category IS NULL OR category='')"
+        ).fetchall()
+        n = 0
+        for r in rows:
+            try:
+                d = json.loads(r["data"] or "{}")
+            except Exception:
+                d = {}
+            new_cat = _pick_category_by_code(d.get("entrust_no"), code_map)
+            if new_cat:
+                conn.execute("UPDATE records SET category=? WHERE id=?",
+                             (new_cat, r["id"]))
+                n += 1
+        if n:
+            _align_reports_category(conn)
+        return n
+
+    try:
+        return db.transaction(_do)
+    except Exception:
+        return 0
 
 
 # --------------------------------------------------------------------------
@@ -662,61 +955,112 @@ def _valid_sync_key(key):
     return bool(key and (key[0] or key[1]))
 
 
+# 同步专用锁：保证同一时刻只有一个全量校正在跑（后台启动校正 / 手动接口 / 写操作触发）
+_SYNC_LOCK = threading.Lock()
+
+
 def _autosync_reports(actor="system"):
-    """把材料台账的记录自动同步到报告收费发放台账。
+    """把材料台账的记录自动同步到报告收费发放台账（批量事务，一次提交）。
 
     规则：
       1. 以「委托编号 + 样品编号」为唯一键；两键全空的记录不参与同步。
       2. 材料台账新出现的键 → 在报告台账新增一条（带入共有项目）。
-      3. 已存在的键 → 用材料台账数据更新共有项目，报告台账专属项目
-         （检测报告领取人、领取日期、缴费单位、结算方式、是否结算、是否开票、备注）原样保留。
+      3. 已存在的键 → 用材料台账数据更新共有项目，报告台账专属项目原样保留。
       4. 材料台账中已不存在的键 → 对应报告记录一并删除（保持两表一致）。
+    所有增 / 改 / 删收集后在单个事务内 executemany 并只 commit 一次，
+    避免 synchronous=FULL 下逐条 fsync 导致大数据量时启动长时间卡住。
     返回新增 / 更新 / 清除条数。
     """
-    mats = _load_records("materials")
-    reps = _load_records("reports")
-    exist = {}
-    for r in reps:
-        k = _sync_key(r["data"])
-        if _valid_sync_key(k):
-            exist.setdefault(k, r)
-    seen = set()
-    added = updated = removed = 0
-    now = _now()
-    for m in mats:
-        k = _sync_key(m["data"])
-        if not _valid_sync_key(k) or k in seen:
-            continue
-        seen.add(k)
-        vals = {f: m["data"].get(f, "") for f in SHARED_FIELDS}
-        old = exist.get(k)
-        if old is None:
-            db.execute(
-                "INSERT INTO records(table_key,year,category,data,created_by,created_at,"
-                "updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-                ("reports", m["year"], m["category"], json.dumps(vals, ensure_ascii=False),
-                 actor, now, actor, now))
-            added += 1
-            continue
-        merged = dict(old["data"]) if isinstance(old["data"], dict) else json.loads(old["data"] or "{}")
-        dirty = False
-        for f in SHARED_FIELDS:
-            if str(merged.get(f, "") or "") != str(vals.get(f, "") or ""):
-                merged[f] = vals.get(f, "")
-                dirty = True
-        if (not dirty and old["year"] == m["year"]
-                and str(old["category"] or "") == str(m["category"] or "")):
-            continue
-        db.execute(
-            "UPDATE records SET year=?,category=?,data=?,updated_by=?,updated_at=? WHERE id=?",
-            (m["year"], m["category"], json.dumps(merged, ensure_ascii=False),
-             actor, now, old["id"]))
-        updated += 1
-    for k, r in exist.items():
-        if k not in seen:
-            db.execute("DELETE FROM records WHERE id=?", (r["id"],))
-            removed += 1
-    return {"added": added, "updated": updated, "removed": removed}
+    with _SYNC_LOCK:
+        now = _now()
+
+        def _do(conn):
+            mats = _load_records("materials")
+            reps = _load_records("reports")
+            exist = {}
+            for r in reps:
+                k = _sync_key(r["data"])
+                if _valid_sync_key(k):
+                    exist.setdefault(k, r)
+            seen = set()
+            inserts, updates, deletes = [], [], []
+            for m in mats:
+                k = _sync_key(m["data"])
+                if not _valid_sync_key(k) or k in seen:
+                    continue
+                seen.add(k)
+                vals = {f: m["data"].get(f, "") for f in SHARED_FIELDS}
+                old = exist.get(k)
+                if old is None:
+                    inserts.append(
+                        (m["year"], m["category"],
+                         json.dumps(vals, ensure_ascii=False), actor, now, actor, now))
+                    continue
+                merged = dict(old["data"]) if isinstance(old["data"], dict) \
+                    else json.loads(old["data"] or "{}")
+                dirty = False
+                for f in SHARED_FIELDS:
+                    if str(merged.get(f, "") or "") != str(vals.get(f, "") or ""):
+                        merged[f] = vals.get(f, "")
+                        dirty = True
+                if (not dirty and old["year"] == m["year"]
+                        and str(old["category"] or "") == str(m["category"] or "")):
+                    continue
+                updates.append(
+                    (m["year"], m["category"],
+                     json.dumps(merged, ensure_ascii=False), actor, now, old["id"]))
+            for k, r in exist.items():
+                if k not in seen:
+                    deletes.append((r["id"],))
+            if inserts:
+                conn.executemany(
+                    "INSERT INTO records(table_key,year,category,data,created_by,created_at,"
+                    "updated_by,updated_at) VALUES('reports',?,?,?,?,?,?,?)", inserts)
+            if updates:
+                conn.executemany(
+                    "UPDATE records SET year=?,category=?,data=?,updated_by=?,updated_at=? "
+                    "WHERE id=?", updates)
+            if deletes:
+                conn.executemany("DELETE FROM records WHERE id=?", deletes)
+            return {"added": len(inserts), "updated": len(updates), "removed": len(deletes)}
+
+        return db.transaction(_do)
+
+
+def run_startup_sync():
+    """同步执行一次报告台账校正（供需要立即拿到结果的场合，如手动接口）。"""
+    try:
+        return _autosync_reports("system")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_STARTUP_SYNC_DONE = threading.Event()
+
+
+def startup_sync_async():
+    """服务就绪后在后台线程校正报告台账，绝不阻塞端口绑定与页面访问。
+
+    首次升级到自动同步版本时，报告台账可能为空，需要按材料台账补全，
+    记录很多时这一步即便已批量化也应放在后台，避免拖慢/卡住启动。
+    """
+    def _job():
+        try:
+            r = _autosync_reports("system")
+            if r and (r.get("added") or r.get("updated") or r.get("removed")):
+                msg = "启动校正：新增 %d 条、更新 %d 条、清除 %d 条" % (
+                    r.get("added", 0), r.get("updated", 0), r.get("removed", 0))
+                db.set_setting("sync_last_time", _now())
+                db.set_setting("sync_last_result", msg)
+                print("【启动校正】报告台账已与材料台账对齐：新增 %s、更新 %s、清除 %s。"
+                      % (r.get("added", 0), r.get("updated", 0), r.get("removed", 0)))
+        except Exception as ex:  # noqa: BLE001
+            print("【启动校正】报告台账校正失败（不影响使用，可在台账页点“立即同步”）：%s" % ex)
+        finally:
+            _STARTUP_SYNC_DONE.set()
+
+    t = threading.Thread(target=_job, name="startup-sync", daemon=True)
+    t.start()
 
 
 def _to_num(v):
@@ -885,6 +1229,8 @@ def _guess_year(table_key, vals, fallback):
 
 @route("POST", r"/api/records")
 def api_record_create(ctx):
+    if not _can_edit(ctx):
+        return _viewer_denied()
     tk = ctx.body.get("table_key")
     if tk not in TABLE_LABELS:
         return err("台账类型不存在")
@@ -912,6 +1258,8 @@ def api_record_create(ctx):
 
 @route("PUT", r"/api/records/(?P<rid>\d+)")
 def api_record_update(ctx):
+    if not _can_edit(ctx):
+        return _viewer_denied()
     rid = _int(ctx.params["rid"])
     row = db.query("SELECT * FROM records WHERE id=?", (rid,), one=True)
     if not row:
@@ -943,6 +1291,8 @@ def api_record_update(ctx):
 
 @route("DELETE", r"/api/records/(?P<rid>\d+)")
 def api_record_delete(ctx):
+    if not _can_edit(ctx):
+        return _viewer_denied()
     rid = _int(ctx.params["rid"])
     row = db.query("SELECT * FROM records WHERE id=?", (rid,), one=True)
     if not row:
@@ -964,6 +1314,8 @@ def api_record_delete(ctx):
 
 @route("POST", r"/api/records/batch-delete")
 def api_records_batch_delete(ctx):
+    if not _can_edit(ctx):
+        return _viewer_denied()
     if not _passcode_ok(ctx.body.get("passcode")):
         return err("口令不正确。口令为当天日期（格式 YYYYMMDD），请重新输入", 403)
     ids = [_int(i) for i in (ctx.body.get("ids") or [])]
@@ -988,6 +1340,8 @@ def api_records_batch_delete(ctx):
 
 @route("POST", r"/api/records/batch-update")
 def api_records_batch_update(ctx):
+    if not _can_edit(ctx):
+        return _viewer_denied()
     if db.get_setting("passcode_for_batch_update", "1") == "1":
         if not _passcode_ok(ctx.body.get("passcode")):
             return err("口令不正确。口令为当天日期（格式 YYYYMMDD），请重新输入", 403)
@@ -1153,6 +1507,8 @@ def _cleanup_import_jobs():
 @route("POST", r"/api/records/import")
 def api_records_import(ctx):
     """一次性导入（兼容旧调用）：解析后立即全部写入。"""
+    if not _can_edit(ctx):
+        return _viewer_denied()
     tk = ctx.body.get("table_key")
     if tk not in TABLE_LABELS:
         return err("台账类型不存在")
@@ -1188,6 +1544,8 @@ def api_records_import(ctx):
 @route("POST", r"/api/records/import/prepare")
 def api_import_prepare(ctx):
     """导入第一步：解析文件并登记任务，返回总数，供前端确认与显示进度。"""
+    if not _can_edit(ctx):
+        return _viewer_denied()
     tk = ctx.body.get("table_key")
     if tk not in TABLE_LABELS:
         return err("台账类型不存在")
@@ -1220,6 +1578,8 @@ def api_import_prepare(ctx):
 @route("POST", r"/api/records/import/commit")
 def api_import_commit(ctx):
     """导入第二步：按 offset 分批写入，返回「已导入 / 总数 / 剩余」。"""
+    if not _can_edit(ctx):
+        return _viewer_denied()
     job_id = _str(ctx.body.get("job_id"))
     try:
         offset = int(ctx.body.get("offset") or 0)
@@ -1352,6 +1712,163 @@ def api_sync_candidates(ctx):
     return ok({"rows": rows, "total": len(rows), "shared_fields": SHARED_FIELDS})
 
 
+# 同步进度状态（供「立即同步」按钮显示 已同步 / 剩余）
+SYNC_CHUNK = 300                      # 每批写入条数：既能看到进度，又不会逐条 fsync
+_SYNC_STATE = {
+    "running": False, "total": 0, "done": 0,
+    "added": 0, "updated": 0, "removed": 0,
+    "started_at": "", "finished_at": "", "message": "", "error": "",
+}
+_SYNC_STATE_LOCK = threading.Lock()
+
+
+def _sync_state():
+    with _SYNC_STATE_LOCK:
+        return dict(_SYNC_STATE)
+
+
+def _sync_update(**kw):
+    with _SYNC_STATE_LOCK:
+        _SYNC_STATE.update(kw)
+
+
+def _sync_job(actor="system"):
+    """按材料台账全量校正报告收费发放台账，并实时汇报进度。
+
+    与写操作触发的 _autosync_reports 同一套规则，区别是：
+      * 分批提交（每 SYNC_CHUNK 条一次事务），因此可以显示「已同步 / 剩余」；
+      * 结果写入 settings，前台随时能看到「上次同步」；
+      * 全程持 _SYNC_LOCK，与写操作触发的自动同步互斥，不会互相冲突。
+    """
+    with _SYNC_LOCK:
+        try:
+            mats = _load_records("materials")
+            reps = _load_records("reports")
+            exist = {}
+            for r in reps:
+                k = _sync_key(r["data"])
+                if _valid_sync_key(k):
+                    exist.setdefault(k, r)
+
+            seen = set()
+            ops = []                    # ("ins"/"upd"/"del", year, category, data_json, rec_id)
+            for m in mats:
+                k = _sync_key(m["data"])
+                if not _valid_sync_key(k) or k in seen:
+                    continue
+                seen.add(k)
+                vals = {f: m["data"].get(f, "") for f in SHARED_FIELDS}
+                old = exist.get(k)
+                if old is None:
+                    ops.append(("ins", m["year"], m["category"],
+                                json.dumps(vals, ensure_ascii=False), None))
+                    continue
+                merged = dict(old["data"]) if isinstance(old["data"], dict) \
+                    else json.loads(old["data"] or "{}")
+                dirty = False
+                for f in SHARED_FIELDS:
+                    if str(merged.get(f, "") or "") != str(vals.get(f, "") or ""):
+                        merged[f] = vals.get(f, "")
+                        dirty = True
+                if (not dirty and old["year"] == m["year"]
+                        and str(old["category"] or "") == str(m["category"] or "")):
+                    continue
+                ops.append(("upd", m["year"], m["category"],
+                            json.dumps(merged, ensure_ascii=False), old["id"]))
+            for k, r in exist.items():
+                if k not in seen:
+                    ops.append(("del", None, None, None, r["id"]))
+
+            total = len(ops)
+            _sync_update(total=total, done=0, added=0, updated=0, removed=0,
+                         message="正在同步…" if total else "已是最新，无需同步")
+            if not total:
+                _sync_update(running=False, finished_at=_now(),
+                             message="已是最新，无需同步（材料台账与报告台账完全一致）")
+                db.set_setting("sync_last_time", _now())
+                db.set_setting("sync_last_result", "已是最新，无需同步")
+                return {"added": 0, "updated": 0, "removed": 0}
+
+            now = _now()
+            done = added = updated = removed = 0
+            for i in range(0, total, SYNC_CHUNK):
+                batch = ops[i:i + SYNC_CHUNK]
+
+                def _do(conn, batch=batch):
+                    ins = [(o[1], o[2], o[3], actor, now, actor, now)
+                           for o in batch if o[0] == "ins"]
+                    upd = [(o[1], o[2], o[3], actor, now, o[4])
+                           for o in batch if o[0] == "upd"]
+                    dele = [(o[4],) for o in batch if o[0] == "del"]
+                    if ins:
+                        conn.executemany(
+                            "INSERT INTO records(table_key,year,category,data,created_by,"
+                            "created_at,updated_by,updated_at)"
+                            " VALUES('reports',?,?,?,?,?,?,?)", ins)
+                    if upd:
+                        conn.executemany(
+                            "UPDATE records SET year=?,category=?,data=?,updated_by=?,"
+                            "updated_at=? WHERE id=?", upd)
+                    if dele:
+                        conn.executemany("DELETE FROM records WHERE id=?", dele)
+                    return len(ins), len(upd), len(dele)
+
+                c = db.transaction(_do)
+                done += len(batch)
+                added += c[0]
+                updated += c[1]
+                removed += c[2]
+                _sync_update(done=done, added=added, updated=updated, removed=removed)
+                time.sleep(0)          # 让出时间片，避免长时间独占解释器
+
+            msg = "同步完成：已同步 %d 条（新增 %d、更新 %d、清除 %d）" % (
+                done, added, updated, removed)
+            _sync_update(running=False, done=total, finished_at=_now(), message=msg)
+            db.set_setting("sync_last_time", _now())
+            db.set_setting("sync_last_result", msg)
+            if added or updated or removed:
+                db.log(actor, "同步材料台账至报告台账", msg)
+            return {"added": added, "updated": updated, "removed": removed}
+        except Exception as ex:  # noqa: BLE001
+            _sync_update(running=False, finished_at=_now(),
+                         message="同步失败：%s" % ex, error=str(ex))
+            return {"added": 0, "updated": 0, "removed": 0, "error": str(ex)}
+
+
+def _start_sync_job(actor):
+    """启动后台同步任务；若已有任务在跑则直接返回 False（前端接着轮询进度）。"""
+    with _SYNC_STATE_LOCK:
+        if _SYNC_STATE.get("running"):
+            return False
+        _SYNC_STATE.update({
+            "running": True, "total": 0, "done": 0, "added": 0, "updated": 0,
+            "removed": 0, "started_at": _now(), "finished_at": "",
+            "message": "正在统计需要同步的记录…", "error": "",
+        })
+    t = threading.Thread(target=_sync_job, args=(actor,), name="manual-sync", daemon=True)
+    t.start()
+    return True
+
+
+@route("GET", r"/api/records/sync-status")
+def api_sync_status(ctx):
+    """查询同步进度：总数 / 已同步 / 剩余。"""
+    st = _sync_state()
+    st["remaining"] = max(0, st["total"] - st["done"])
+    return ok({"state": st, "last": _sync_last_state()})
+
+
+@route("POST", r"/api/records/sync-start")
+def api_sync_start(ctx):
+    """点「立即同步」：启动后台同步任务，前端随后轮询 /api/records/sync-status。"""
+    if not _can_edit(ctx):
+        return _viewer_denied()
+    started = _start_sync_job(ctx.user["username"])
+    st = _sync_state()
+    st["remaining"] = max(0, st["total"] - st["done"])
+    return ok({"started": started, "state": st})
+
+
 @route("POST", r"/api/records/sync-from-materials")
 def api_sync_from_materials(ctx):
     """把材料台账中选定的记录同步到报告收费发放台账（仅带入共有项目）。
@@ -1362,6 +1879,8 @@ def api_sync_from_materials(ctx):
       all              是否同步所选年份 / 类别下的全部记录
       mode             skip（仅新增，已同步的跳过）/ update（新增，并更新已同步记录的共有项目）
     """
+    if not _can_edit(ctx):
+        return _viewer_denied()
     year = ctx.body.get("year")
     category = _str(ctx.body.get("category"))
     ids = [_int(i) for i in (ctx.body.get("ids") or [])]
@@ -1417,11 +1936,55 @@ def api_sync_from_materials(ctx):
 @route("POST", r"/api/records/sync-auto")
 def api_sync_auto(ctx):
     """立即按材料台账全量校正报告收费发放台账（与自动同步同一套规则）。"""
+    if not _can_edit(ctx):
+        return _viewer_denied()
     r = _autosync_reports(ctx.user["username"])
-    db.log(ctx.user["username"], "同步材料台账至报告台账",
-           "新增 %d 条、更新 %d 条、清除 %d 条" % (r["added"], r["updated"], r["removed"]))
+    msg = "同步完成：新增 %d 条、更新 %d 条、清除 %d 条" % (
+        r["added"], r["updated"], r["removed"])
+    db.set_setting("sync_last_time", _now())
+    db.set_setting("sync_last_result", msg)
+    db.log(ctx.user["username"], "同步材料台账至报告台账", msg)
     return ok(r)
 
+
+
+# --------------------------------------------------------------------------
+# 系统注册（授权）
+# --------------------------------------------------------------------------
+@route("GET", r"/api/license")
+def api_license(ctx):
+    return ok({"license": _license_state()})
+
+
+@route("POST", r"/api/license/activate")
+def api_license_activate(ctx):
+    """完成系统注册：校验机构名称与注册码是否一致，通过后锁定机构名称。"""
+    if not _is_admin(ctx):
+        return err("仅管理员可完成系统注册", 403)
+    org = _str(ctx.body.get("org"))
+    code = _str(ctx.body.get("code"))
+    if not org:
+        return err("请填写机构名称")
+    if not code:
+        return err("请填写注册码")
+    st = _license_state()
+    if st["registered"] and lic.norm_org(org) != lic.norm_org(st["org"]):
+        return err("本系统已与机构名称「%s」完成绑定，注册后机构名称不可修改" % st["org"])
+    res = lic.parse_code(org, code)
+    if not res["ok"]:
+        return err(res["msg"])
+    db.set_setting("reg_org", org.strip())
+    db.set_setting("reg_code", lic.strip_code(code))
+    db.set_setting("reg_kind", res["kind"])
+    db.set_setting("reg_expire", res["expire"])
+    db.set_setting("reg_at", _now())
+    # 注册信息与系统设置中的机构名称保持一致（此后该名称锁定）
+    db.set_setting("org_name", org.strip())
+    _LIC_CACHE["t"] = 0
+    label = lic.KIND_LABELS.get(res["kind"], res["kind"])
+    detail = lic.fmt_date(res["expire"]) if res["kind"] == lic.ANNUAL_CHAR else "永久有效"
+    db.log(ctx.user["username"], "系统注册", "%s / %s / %s" % (org.strip(), label, detail))
+    return ok({"license": _license_state(), "message": "注册成功，机构名称已绑定且不可修改"})
 
 
 # --------------------------------------------------------------------------
@@ -1430,29 +1993,70 @@ def api_sync_auto(ctx):
 @route("GET", r"/api/stats")
 def api_stats(ctx):
     year = ctx.query.get("year")
-    result = {"tables": {}, "by_category": [], "recent": [], "by_month": []}
+    yint = _int(year) if str(year or "").strip() else None
+
+    # 一次性按台账类型加载全部记录，避免对同一张表反复查询。
+    all_rows = {tk: _load_records(tk) for tk in TABLE_LABELS}
+
+    def _in_year(rows):
+        """按年度过滤；未指定年度时返回全部。"""
+        if not yint:
+            return rows
+        return [r for r in rows if _int(r.get("year")) == yint]
+
+    tables = {}
     for tk, label in TABLE_LABELS.items():
-        result["tables"][tk] = {"label": label, "count": len(_load_records(tk, year))}
-    mats = _load_records("materials", year)
+        tables[tk] = {"label": label,
+                      "count": len(_in_year(all_rows[tk])),
+                      "count_all": len(all_rows[tk])}
+
+    # 委托数：按委托编号去重（编号相同的多行记录视为同一个委托）
+    def _entrust_count(rows):
+        seen = set()
+        for r in rows:
+            no = str((r["data"] or {}).get("entrust_no") or "").strip()
+            if no:
+                seen.add(no)
+        return len(seen)
+
+    mats_all = all_rows.get("materials", [])
+    nc_all = all_rows.get("nonconforming", [])
+    mats_year = _in_year(mats_all)
+    nc_year = _in_year(nc_all)
+
+    summary = {
+        "ledger_total": len(mats_all),
+        "ledger_year": len(mats_year),
+        "defect_total": len(nc_all),
+        "defect_year": len(nc_year),
+        "entrust_total": _entrust_count(mats_all),
+        "entrust_year": _entrust_count(mats_year),
+    }
+
+    result = {"tables": tables, "summary": summary,
+              "by_category": [], "recent": [], "by_month": []}
+
     cat_count = {}
-    for r in mats:
+    for r in mats_year:
         c = r["category"] or "未分类"
         cat_count[c] = cat_count.get(c, 0) + 1
     result["by_category"] = sorted(
         [{"name": k, "count": v} for k, v in cat_count.items()],
         key=lambda x: -x["count"])[:12]
+
     month_count = {}
     for tk in TABLE_LABELS:
-        for r in _load_records(tk, year):
+        for r in _in_year(all_rows[tk]):
             v = r["data"].get("entrust_date") or r["data"].get("report_date") or ""
             m = re.match(r"^(\d{4})-(\d{2})", str(v))
             if m:
                 month_count[m.group(2)] = month_count.get(m.group(2), 0) + 1
     result["by_month"] = [{"month": "%02d" % i, "count": month_count.get("%02d" % i, 0)}
                           for i in range(1, 13)]
+
     recent = []
     for tk in TABLE_LABELS:
-        for r in _load_records(tk, year):
+        for r in _in_year(all_rows[tk]):
             recent.append({"table_key": tk, "table_label": TABLE_LABELS[tk],
                            "id": r["id"], "created_at": r["created_at"],
                            "created_by": r["created_by"],
@@ -1501,9 +2105,177 @@ def api_backup(ctx):
 
 
 # --------------------------------------------------------------------------
+# 数据清空 / 备份提醒 / WebDAV 自动备份
+# --------------------------------------------------------------------------
+def _backup_remind_state(ctx):
+    """管理员登录后提醒备份（一天一次）的状态。"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    enabled = db.get_setting("backup_remind", "1") == "1"
+    return {
+        "enabled": enabled,
+        "due": bool(enabled and _is_admin(ctx)
+                    and db.get_setting("backup_remind_date", "") != today),
+    }
+
+
+def _webdav_state():
+    """向前端返回 WebDAV 配置（不含密码）。"""
+    s = db.get_settings()
+    return {
+        "enabled": s.get("webdav_enabled", "0") == "1",
+        "url": s.get("webdav_url", ""),
+        "user": s.get("webdav_user", ""),
+        "dir": s.get("webdav_dir", ""),
+        "interval_hours": s.get("webdav_interval_hours", "24"),
+        "keep": s.get("webdav_keep", "10"),
+        "insecure": s.get("webdav_insecure", "0") == "1",
+        "has_pass": bool(s.get("webdav_pass", "")),
+        "last_time": s.get("webdav_last_time", ""),
+        "last_result": s.get("webdav_last_result", ""),
+    }
+
+
+@route("POST", r"/api/backup/remind-ack")
+def api_backup_remind_ack(ctx):
+    """记下今天已提醒过管理员备份，同一天不再弹窗。也清楚地表示今天不再提醒。"""
+    db.set_setting("backup_remind_date", datetime.now().strftime("%Y-%m-%d"))
+    return ok()
+
+
+@route("POST", r"/api/clear")
+def api_clear_data(ctx):
+    """清空数据（仅管理员，需当天日期口令）。"""
+    if not _is_admin(ctx):
+        return err("仅管理员可清空数据", 403)
+    if not _passcode_ok(ctx.body.get("passcode")):
+        return err("口令不正确。口令为当天日期（格式 YYYYMMDD），请重新输入", 403)
+    scope = _str(ctx.body.get("scope"))
+    if scope not in db.CLEAR_SCOPES:
+        return err("清空类型不存在")
+    year = _int(ctx.body.get("year")) if str(ctx.body.get("year") or "").strip() else None
+    if scope in ("materials_year", "nonconforming_year") and not year:
+        return err("请选择要清空的年度")
+    label = db.CLEAR_LABELS.get(scope, scope)
+    try:
+        info = db.clear_data(scope, year)
+    except Exception as ex:  # noqa: BLE001
+        return err("清空失败：%s" % ex)
+    # 材料台账被清空后，报告收费发放台账需按新数据重新校正
+    if scope in ("materials_year", "all_ledgers", "all_data"):
+        try:
+            _autosync_reports(ctx.user["username"])
+        except Exception:  # noqa: BLE001
+            pass
+    detail = "、".join("%s %s" % (k, v) for k, v in info.items())
+    db.log(ctx.user["username"], "清空数据", "%s：%s" % (label, detail))
+    return ok({"scope": scope, "label": label, "detail": info,
+               "settings": db.get_settings()})
+
+
+def webdav_backup_now(trigger="manual"):
+    """把数据库快照上传到 WebDAV。返回 (ok, message)。"""
+    s = db.get_settings()
+    url = (s.get("webdav_url") or "").strip()
+    if not url:
+        return False, "尚未配置 WebDAV 地址"
+    try:
+        content = db.webdav_snapshot_bytes()
+    except Exception as ex:  # noqa: BLE001
+        return False, "生成数据库快照失败：%s" % ex
+    name = "ledger_%s.db" % datetime.now().strftime("%Y%m%d_%H%M%S")
+    keep = _int(s.get("webdav_keep"), 10)
+    okk, msg = webdav.upload(
+        url, s.get("webdav_user", ""), s.get("webdav_pass", ""),
+        s.get("webdav_dir", ""), name, content,
+        insecure=(s.get("webdav_insecure") == "1"), keep=keep)
+    stamp = _now()
+    if okk:
+        db.set_setting("webdav_last_time", stamp)
+        db.set_setting("webdav_last_result", "%s 上传成功（%s）" % (stamp, name))
+    else:
+        db.set_setting("webdav_last_result", "%s 上传失败：%s" % (stamp, msg))
+    return okk, msg
+
+
+@route("POST", r"/api/webdav/test")
+def api_webdav_test(ctx):
+    """测试 WebDAV 连接（使用页面当前填写的值，可未保存）。"""
+    if not _is_admin(ctx):
+        return err("仅管理员可操作", 403)
+    b = ctx.body
+    url = _str(b.get("url")) or db.get_setting("webdav_url")
+    user = _str(b.get("user")) if b.get("user") is not None else db.get_setting("webdav_user")
+    pwd = _str(b.get("pass")) if b.get("pass") else db.get_setting("webdav_pass")
+    subdir = _str(b.get("dir")) if b.get("dir") is not None else db.get_setting("webdav_dir")
+    insecure = str(b.get("insecure")) == "1" or db.get_setting("webdav_insecure", "0") == "1"
+    okk, msg = webdav.test(url, user, pwd, subdir, insecure)
+    if okk:
+        db.log(ctx.user["username"], "测试 WebDAV 连接", msg)
+    return ok({"message": msg}) if okk else err(msg)
+
+
+@route("POST", r"/api/webdav/backup")
+def api_webdav_backup(ctx):
+    """立即上传一份数据库快照到 WebDAV。"""
+    if not _is_admin(ctx):
+        return err("仅管理员可操作", 403)
+    okk, msg = webdav_backup_now("manual")
+    db.log(ctx.user["username"], "WebDAV 备份", msg)
+    return ok({"message": msg}) if okk else err(msg)
+
+
+# ---- WebDAV 定时自动备份（后台线程） ----
+_WEBDAV_STARTED = threading.Event()
+
+
+def _webdav_tick():
+    s = db.get_settings()
+    if s.get("webdav_enabled", "0") != "1" or not (s.get("webdav_url") or "").strip():
+        return
+    interval = _int(s.get("webdav_interval_hours"), 24)
+    if interval <= 0:
+        interval = 24
+    last = (s.get("webdav_last_time") or "").strip()
+    if last:
+        try:
+            last_dt = datetime.strptime(last, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            last_dt = None
+        if last_dt and (datetime.now() - last_dt).total_seconds() < interval * 3600:
+            return
+    okk, msg = webdav_backup_now("auto")
+    print("【WebDAV 自动备份】%s" % msg)
+
+
+def _webdav_loop():
+    import time
+    time.sleep(30)          # 启动后稍等片刻再试，避免与开机自检清林
+    while True:
+        try:
+            _webdav_tick()
+        except Exception as ex:  # noqa: BLE001
+            print("【WebDAV 自动备份】检查失败：%s" % ex)
+        time.sleep(60)
+
+
+def start_webdav_scheduler():
+    """供服务启动时调用：开启 WebDAV 定时自动备份线程（只启动一次）。"""
+    if _WEBDAV_STARTED.is_set():
+        return
+    _WEBDAV_STARTED.set()
+    t = threading.Thread(target=_webdav_loop, name="webdav-backup", daemon=True)
+    t.start()
+
+
+# --------------------------------------------------------------------------
 # 路由分发
 # --------------------------------------------------------------------------
 def dispatch(method, path, query, body, user):
+    # 试用期 / 按年注册到期后：只读接口照常放行，写操作一律拦下（登录与注册不受影响）
+    if method != "GET" and path not in LICENSE_OPEN_PATHS:
+        if _license_expired():
+            return err("试用期或注册有效期已结束，请由管理员在「系统设置 → 系统注册」"
+                       "中输入注册码完成注册后再操作", 403)
     for m, rx, fn in ROUTES:
         if m != method:
             continue
