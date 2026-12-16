@@ -332,3 +332,34 @@ table.grid tbody td { vertical-align: middle; }
 .imp-track > i{display:block;height:100%;width:0;background:linear-gradient(90deg,#3b82f6,#22c55e);transition:width .15s}
 .imp-num{margin-top:8px;font-size:13px;color:#475569}
 .imp-num b{color:#1d4ed8}
+
+/* ---------- 系统注册提示条 ---------- */
+.lic-banner{padding:9px 16px;font-size:13.5px;line-height:1.6;border-bottom:1px solid transparent}
+.lic-banner.warn{background:#fffbeb;color:#92400e;border-bottom-color:#fde68a}
+.lic-banner.danger{background:#fef2f2;color:#b91c1c;border-bottom-color:#fecaca}
+.lic-banner.hidden{display:none}
+
+/* ---------- 系统注册卡片 ---------- */
+.lic-status{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.lic-status .lic-msg{font-size:13.5px;color:#334155}
+.lic-bar{max-width:420px}
+.lic-sum{font-size:13px;color:#2563eb;cursor:pointer}
+
+/* ---------- 分页跳页 / 联系注册二维码 ---------- */
+.pager .pg-jump{display:flex;align-items:center;gap:6px}
+.pager .pg-jump input{width:66px;height:30px;border:1px solid var(--border-strong);border-radius:6px;padding:0 8px;text-align:center;background:#fff;font-size:13px}
+.qr-box{display:flex;flex-direction:column;align-items:center;gap:8px;padding:8px 0}
+.qr-box img{width:258px;height:258px;border:1px solid #e2e8f0;border-radius:10px;background:#fff}
+.qr-box .qr-cap{font-size:12.5px;color:#64748b}
+
+/* ---------- 报告台账同步面板 ---------- */
+.sync-panel{margin:0 0 12px;padding:10px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px}
+.sync-panel .sync-last{font-size:13px;color:#475569}
+.sync-panel .sync-prog{margin-top:10px}
+.sync-panel .sync-prog.hidden{display:none}
+.sync-head{font-size:13px;color:#1e293b;margin-bottom:6px;font-weight:600}
+.sync-bar{height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;max-width:640px}
+.sync-bar > i{display:block;height:100%;background:linear-gradient(90deg,#3b82f6,#2563eb);border-radius:999px;transition:width .25s ease}
+.sync-nums{margin-top:6px;font-size:13px;color:#334155}
+.sync-nums b{color:#1d4ed8}
+.sync-msg{margin-top:4px;font-size:12.5px;color:#64748b}

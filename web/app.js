@@ -138,7 +138,7 @@ const Store = { token: localStorage.getItem('ledger_token') || '' };
 
 function mkLedger() {
   return {
-    year: null, category: '', filters: [], sort: '', order: 'asc', page: 1, size: 20,
+    year: null, category: '', filters: [], sort: '', order: 'asc', page: 1, size: null,
     selected: new Set(), rows: [], total: 0,
     ff: '', fv: '', fd1: '', fd2: '',   // 筛选条：项目 / 关键词 / 起止日期
     showFields: null                     // 台账表格当前显示的项目（null = 按默认显示）
@@ -148,6 +148,9 @@ function mkLedger() {
 const state = {
   user: null,
   settings: {},
+  license: {},
+  syncLast: {},
+  roleLabels: {},
   years: [],
   currentYear: null,
   categories: [],
@@ -156,6 +159,8 @@ const state = {
   brand: {},
   duties: [],
   dutyUsers: {},
+  backupRemind: {},
+  webdav: {},
   page: 'dashboard',
   ledger: {
     materials:      mkLedger(),
@@ -165,11 +170,40 @@ const state = {
 };
 
 function isAdmin() { return state.user && state.user.role === 'admin'; }
+// 「员工（查询）」为只读角色：只能查看与导出台账，不能新增 / 修改 / 删除
+function isViewer() { return state.user && state.user.role === 'viewer'; }
+function canEdit() { return !isViewer(); }
+const ROLE_SHORT = { admin: '管理员', staff: '员工', viewer: '员工（查询）' };
+function roleShort(role) { return ROLE_SHORT[role] || '员工'; }
+function roleLabel(role) { return (state.roleLabels || {})[role] || roleShort(role); }
 function tblName(tk) { return state.tableLabels[tk] || tk; }
 function enabledFields(tk) { return (state.fields[tk] || []).filter(f => f.enabled); }
 function allFields(tk) { return state.fields[tk] || []; }
 function getLedger(tk) { return state.ledger[tk]; }
 function catNames() { return state.categories.map(c => c.name); }
+// 台账每页条数：取「系统设置 → 台账默认每页条数」（默认 20 条）。
+// 台账页内的「每页」下拉可临时调整，只影响本次会话，不改动系统设置。
+function ledgerSizeDefault() {
+  const v = Number((state.settings || {}).ledger_page_size);
+  return (v >= 0) ? v : 20;
+}
+function ensureLedgerSize(st) {
+  if (st.size === null || st.size === undefined) st.size = ledgerSizeDefault();
+  return st.size;
+}
+// 设置保存后，把三类台账的每页条数重置为新的默认值（下次进入台账即生效）
+function applyLedgerSizeDefault() {
+  ['materials', 'reports', 'nonconforming'].forEach(tk => {
+    const st = state.ledger[tk];
+    st.size = null;
+    st.page = 1;
+  });
+}
+// 列表每页条数：取「系统设置 → 列表默认每页条数」（默认 50 条），用于操作日志等台账以外的列表
+function listPageSize() {
+  const v = Number((state.settings || {}).page_size);
+  return (v > 0) ? v : 50;
+}
 
 /* ------------------------- API ------------------------- */
 async function api(path, opt) {
@@ -369,6 +403,11 @@ function enterApp(data) {
   state.tableLabels = data.table_labels || {};
   state.duties = data.duties || [];
   state.dutyUsers = data.duty_users || {};
+  state.backupRemind = data.backup_remind || {};
+  state.webdav = data.webdav || {};
+  state.license = data.license || {};
+  state.syncLast = data.sync_last || {};
+  state.roleLabels = data.role_labels || state.roleLabels;
 
   ['materials', 'reports', 'nonconforming'].forEach(tk => {
     if (!state.ledger[tk].year) state.ledger[tk].year = state.currentYear;
@@ -379,13 +418,19 @@ function enterApp(data) {
   applyBrand();
 
   $('#sideUser').innerHTML = '<b>' + esc(state.user.real_name || state.user.username) + '</b>' +
-    esc(state.user.username) + '　·　' + (isAdmin() ? '管理员' : '员工');
-  $('#userChip').textContent = (isAdmin() ? '管理员 · ' : '员工 · ') + (state.user.real_name || state.user.username);
+    esc(state.user.username) + '　·　' + esc(roleShort(state.user.role));
+  $('#userChip').textContent = roleShort(state.user.role) + ' · ' + (state.user.real_name || state.user.username);
   startClock();
   applySidebarPref();
 
   buildNav();
   go('dashboard');
+  applyLicenseUI();
+  if (state.license && state.license.expired) {
+    setTimeout(() => toast('系统试用期或注册有效期已结束，当前仅可查看与导出数据', 'warn'), 1200);
+  }
+  // 管理员登录后提醒备份数据库（一天一次，由服务端记录提醒日期）
+  setTimeout(checkBackupRemind, 900);
 }
 
 async function refreshMeta() {
@@ -399,7 +444,13 @@ async function refreshMeta() {
   state.tableLabels = r.table_labels;
   state.duties = r.duties || state.duties;
   state.dutyUsers = r.duty_users || state.dutyUsers;
+  state.backupRemind = r.backup_remind || state.backupRemind;
+  state.webdav = r.webdav || state.webdav;
+  state.license = r.license || state.license;
+  state.syncLast = r.sync_last || state.syncLast;
+  state.roleLabels = r.role_labels || state.roleLabels;
   applyBrand();
+  applyLicenseUI();
 }
 
 /* ------------------------- 菜单 ------------------------- */
@@ -433,10 +484,21 @@ const NAV_STAFF = [
   { key: 'settings', icon: '⚙', text: '账号设置' }
 ];
 
+const NAV_VIEWER = [
+  { group: '概览' },
+  { key: 'dashboard', icon: '▤', text: '工作台' },
+  { group: '台账查询' },
+  { key: 'materials', icon: '▦', text: '材料台账' },
+  { key: 'reports', icon: '▥', text: '报告收费发放台账' },
+  { key: 'nonconforming', icon: '▧', text: '不合格台账' },
+  { group: '个人' },
+  { key: 'settings', icon: '⚙', text: '账号设置' }
+];
+
 let navBound = false;
 
 function buildNav() {
-  const list = isAdmin() ? NAV_ADMIN : NAV_STAFF;
+  const list = isAdmin() ? NAV_ADMIN : (isViewer() ? NAV_VIEWER : NAV_STAFF);
   const nav = $('#sideNav');
   nav.innerHTML = list.map(it => {
     if (it.group) return '<div class="nav-group">' + esc(it.group) + '</div>';
@@ -507,14 +569,20 @@ async function renderDashboard() {
   if (!r.ok) { contentEl.innerHTML = '<div class="empty">' + esc(r.error) + '</div>'; return; }
 
   const t = r.tables;
+  const s = r.summary || { ledger_total: 0, ledger_year: 0, defect_total: 0,
+    defect_year: 0, entrust_total: 0, entrust_year: 0 };
+  const yr = state.currentYear;
   let html = '<div class="stat-grid">';
-  html += statCard('材料台账', t.materials ? t.materials.count : 0, '条记录', '');
-  html += statCard('报告收费发放台账', t.reports ? t.reports.count : 0, '条记录', 'a');
-  html += statCard('不合格台账', t.nonconforming ? t.nonconforming.count : 0, '条记录', 'b');
-  const total = (t.materials ? t.materials.count : 0) + (t.reports ? t.reports.count : 0) +
-    (t.nonconforming ? t.nonconforming.count : 0);
-  html += statCard(state.currentYear + ' 年度合计', total, '条记录', 'c');
+  html += statCard('台账总条数（全部年度）', s.ledger_total, '条', '');
+  html += statCard(yr + ' 年度台账总条数', s.ledger_year, '条', 'a');
+  html += statCard('不合格台账总条数（全部年度）', s.defect_total, '条', '');
+  html += statCard(yr + ' 年度不合格台账条数', s.defect_year, '条', 'b');
+  html += statCard('委托总数（全部年度）', s.entrust_total, '个', 'a');
+  html += statCard(yr + ' 年度委托总数', s.entrust_year, '个', 'c');
   html += '</div>';
+  html += '<div class="hint-box" style="margin:-4px 0 16px">' +
+    '「台账总条数」与「委托总数」均针对<b>材料台账</b>：委托数按<b>委托编号</b>去重，' +
+    '同一委托编号下的多条样品记录只记为一个委托；不合格台账条数独立统计。</div>';
 
   html += '<div class="grid2">';
   // 类别分布
@@ -588,7 +656,17 @@ function renderLedger(tk) {
   if (!st.year) st.year = state.currentYear;
   const hasCat = (tk === 'materials' || tk === 'reports');
   const derived = (tk === 'reports');
+  const readOnly = isViewer();
   const contentEl = $('#content');
+  const tools = readOnly
+    ? '<button class="btn btn-outline btn-sm" id="ldExport">导出</button>'
+    : (derived
+        ? '<button class="btn btn-outline btn-sm" id="ldExport">导出</button>' +
+          '<button class="btn btn-primary btn-sm" id="ldSyncNow">立即同步</button>'
+        : '<button class="btn btn-outline btn-sm" id="ldTpl">导入模板</button>' +
+          '<button class="btn btn-outline btn-sm" id="ldImport">导入</button>' +
+          '<button class="btn btn-outline btn-sm" id="ldExport">导出</button>' +
+          '<button class="btn btn-primary btn-sm" id="ldAdd">+ 新增</button>');
   contentEl.innerHTML =
     '<div class="card">' +
       '<div class="card-head">' +
@@ -600,16 +678,16 @@ function renderLedger(tk) {
           (hasCat ? '<select id="ldCat" style="height:32px;border:1px solid #cbd5e1;border-radius:6px;padding:0 8px;max-width:180px">' + catOptions(st.category) + '</select>' : '') +
           '<button class="btn btn-outline btn-sm" id="ldCols">显示项目</button>' +
           '<button class="btn btn-outline btn-sm" id="ldSort">排序</button>' +
-          (derived
-            ? '<button class="btn btn-outline btn-sm" id="ldExport">导出</button>' +
-              '<button class="btn btn-outline btn-sm" id="ldSyncNow">立即同步</button>'
-            : '<button class="btn btn-outline btn-sm" id="ldTpl">导入模板</button>' +
-              '<button class="btn btn-outline btn-sm" id="ldImport">导入</button>' +
-              '<button class="btn btn-outline btn-sm" id="ldExport">导出</button>' +
-              '<button class="btn btn-primary btn-sm" id="ldAdd">+ 新增</button>') +
+          tools +
         '</div>' +
       '</div>' +
-      (derived ? '<div class="ledger-tip">本台账与材料台账<b>自动同步</b>：材料台账新增、修改、删除记录后，本台账自动跟随更新，共有项目（委托日期、委托编号、样品编号、规格型号/分类、样品名称、点数/组数/构件件数等、委托单位、施工单位、工程名称）自动带入。双击任意一行可编辑检测报告领取人、领取日期、缴费单位、结算方式等项目；本台账不提供导入与手工新增。</div>' : '') +
+      (readOnly ? '<div class="ledger-tip">当前账号为<b>员工（查询）</b>：只能查看与导出台账数据，不能新增、修改或删除记录。</div>' : '') +
+      (derived
+        ? (readOnly
+            ? '<div class="ledger-tip">本台账与材料台账<b>自动同步</b>：材料台账新增、修改、删除记录后，本台账自动跟随更新，共有项目（委托日期、委托编号、样品编号、规格型号/分类、样品名称、点数/组数/构件件数等、委托单位、施工单位、工程名称）自动带入。</div>'
+            : '<div class="ledger-tip">本台账与材料台账<b>自动同步</b>：材料台账新增、修改、删除记录后，本台账自动跟随更新，共有项目（委托日期、委托编号、样品编号、规格型号/分类、样品名称、点数/组数/构件件数等、委托单位、施工单位、工程名称）自动带入。双击任意一行可编辑检测报告领取人、领取日期、缴费单位、结算方式等项目；本台账不提供导入与手工新增。若发现数据未及时同步，可点右上角<b>「立即同步」</b>补同步。</div>')
+        : '') +
+      (derived ? '<div class="sync-panel" id="syncPanel"></div>' : '') +
       '<div id="filterPanel" class="filter-panel"></div>' +
       '<div id="selBar" class="sel-bar hidden"></div>' +
       '<div class="table-wrap" id="tableWrap"></div>' +
@@ -617,6 +695,7 @@ function renderLedger(tk) {
     '</div>';
   bindLedgerEvents(tk);
   renderFilterPanel(tk);
+  if (derived) renderSyncPanel(tk);
   loadLedger(tk);
 }
 
@@ -648,6 +727,7 @@ function bindLedgerEvents(tk) {
       loadLedger(tk);
       return;
     }
+    if (!canEdit()) return;
     if (e.target.id === 'chkAll') {
       const on = e.target.checked;
       st.rows.forEach(r => { if (on) st.selected.add(r.id); else st.selected.delete(r.id); });
@@ -684,6 +764,7 @@ function bindLedgerEvents(tk) {
     if (e.target.closest('.col-chk') || e.target.closest('.col-act')) return;
     const id = parseInt(tr.dataset.id, 10);
     if (!id) return;
+    if (!canEdit()) { toast('当前账号为「员工（查询）」，不能修改台账记录', 'warn'); return; }
     openRecordForm(tk, id);
   });
 }
@@ -716,6 +797,7 @@ function openSortDialog(tk) {
 
 async function loadLedger(tk) {
   const st = getLedger(tk);
+  ensureLedgerSize(st);
   const wrap = $('#tableWrap');
   if (!wrap) return;          // 页面已切换，本次渲染作废
   wrap.innerHTML = '<div class="empty">加载中…</div>';
@@ -744,43 +826,54 @@ async function loadLedger(tk) {
 function renderLedgerTable(tk, rows) {
   const st = getLedger(tk);
   const fields = effectiveShowFields(tk);
+  const readOnly = isViewer();
   const wrap = $('#tableWrap');
   if (!wrap) return;          // 页面已切换
   let h = '<table class="grid"><thead><tr>' +
-    '<th class="col-chk"><input type="checkbox" id="chkAll"></th>' +
+    (readOnly ? '' : '<th class="col-chk"><input type="checkbox" id="chkAll"></th>') +
     '<th class="col-idx">序号</th>';
   fields.forEach(f => {
     const arrow = st.sort === f.field_key ? (st.order === 'asc' ? ' ▲' : ' ▼') : '';
     h += '<th class="sortable" data-sort="' + f.field_key + '" style="min-width:' + (f.width || 120) + 'px">' +
       esc(f.label) + arrow + '</th>';
   });
-  h += '<th class="col-act">操作</th></tr></thead><tbody>';
+  if (!readOnly) h += '<th class="col-act">操作</th>';
+  h += '</tr></thead><tbody>';
 
   if (!rows.length) {
     const hint = (tk === 'reports')
       ? '当前条件下暂无台账记录；材料台账录入记录后会自动同步到这里'
       : '当前条件下暂无台账记录，可点击「+ 新增」手工录入或「导入」批量导入';
-    h += '<tr><td colspan="' + (fields.length + 3) + '"><div class="empty">' +
+    h += '<tr><td colspan="' + (fields.length + (readOnly ? 1 : 3)) + '"><div class="empty">' +
       '<span class="big">📋</span>' + hint + '</div></td></tr>';
   } else {
     const base = st.size > 0 ? (st.page - 1) * st.size : 0;
     rows.forEach((row, i) => {
       const sel = st.selected.has(row.id) ? ' sel' : '';
       h += '<tr class="' + sel + '" data-id="' + row.id + '">';
-      h += '<td class="col-chk"><input type="checkbox" class="row-chk"' + (st.selected.has(row.id) ? ' checked' : '') + '></td>';
+      if (!readOnly) {
+        h += '<td class="col-chk"><input type="checkbox" class="row-chk"' + (st.selected.has(row.id) ? ' checked' : '') + '></td>';
+      }
       h += '<td class="col-idx">' + (base + i + 1) + '</td>';
       fields.forEach(f => {
         const v = pick(row.data, f.field_key);
         h += '<td title="' + esc(v) + '">' + cellHtml(f, v) + '</td>';
       });
-      h += '<td class="col-act"><span class="link" data-act="edit">编辑</span>' +
-        '<span class="link danger" data-act="del">删除</span></td></tr>';
+      if (!readOnly) {
+        h += '<td class="col-act"><span class="link" data-act="edit">编辑</span>' +
+          '<span class="link danger" data-act="del">删除</span></td>';
+      }
+      h += '</tr>';
     });
   }
   h += '</tbody></table>';
   wrap.innerHTML = h;
   const chkAll = $('#chkAll');
   if (chkAll) chkAll.checked = rows.length > 0 && rows.every(r => st.selected.has(r.id));
+  if (readOnly) {
+    const bar = $('#selBar');
+    if (bar) { bar.classList.add('hidden'); bar.innerHTML = ''; }
+  }
 }
 
 function cellHtml(f, val) {
@@ -796,6 +889,7 @@ function cellHtml(f, val) {
 
 function renderPager(tk) {
   const st = getLedger(tk);
+  ensureLedgerSize(st);
   const pages = st.size > 0 ? Math.max(1, Math.ceil((st.total || 0) / st.size)) : 1;
   const el = $('#pager');
   if (!el) return;            // 页面已切换
@@ -809,17 +903,29 @@ function renderPager(tk) {
     '</select>' +
     '<button class="btn btn-outline btn-sm" id="pgPrev"' + (st.page <= 1 ? ' disabled' : '') + '>上一页</button>' +
     '<span>第 <b>' + st.page + '</b> / ' + pages + ' 页</span>' +
-    '<button class="btn btn-outline btn-sm" id="pgNext"' + (st.page >= pages ? ' disabled' : '') + '>下一页</button>';
-  $('#pgSize').onchange = e => { st.size = parseInt(e.target.value, 10); st.page = 1; loadLedger(tk); };
+    '<button class="btn btn-outline btn-sm" id="pgNext"' + (st.page >= pages ? ' disabled' : '') + '>下一页</button>' +
+    '<span class="pg-jump">跳至<input id="pgJump" type="number" min="1" max="' + pages + '" value="' + st.page + '">页' +
+    '<button class="btn btn-outline btn-sm" id="pgGo">跳转</button></span>';
+  $('#pgSize').onchange = e => { st.size = parseInt(e.target.value, 10); st.page = 1; st.selected.clear(); updateSelBar(tk); loadLedger(tk); };
   $('#pgPrev').onclick = () => { if (st.page > 1) { st.page--; loadLedger(tk); } };
   $('#pgNext').onclick = () => { if (st.page < pages) { st.page++; loadLedger(tk); } };
+  const goPage = () => {
+    const v = parseInt(($('#pgJump') || {}).value, 10);
+    if (!v || v < 1) { toast('请输入要跳转的页码', 'warn'); return; }
+    const p = Math.min(v, pages);
+    if (p === st.page) { toast('当前已是第 ' + p + ' 页', 'ok'); return; }
+    st.page = p;
+    loadLedger(tk);
+  };
+  if ($('#pgGo')) $('#pgGo').onclick = goPage;
+  if ($('#pgJump')) $('#pgJump').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); goPage(); } };
 }
 
 function updateSelBar(tk) {
   const st = getLedger(tk);
   const bar = $('#selBar');
   if (!bar) return;
-  if (!st.selected.size) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
+  if (!canEdit() || !st.selected.size) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
   bar.classList.remove('hidden');
   bar.innerHTML =
     '已选中 <span class="badge">' + st.selected.size + '</span> 条记录' +
@@ -1437,24 +1543,226 @@ async function downloadTemplate(tk) {
   toast('导入模板已下载', 'ok');
 }
 
-/* ------------------------- 报告台账立即同步 ------------------------- */
+/* ------------------------- 报告台账立即同步（带进度） ------------------------- */
+let syncTimer = null;
+
+function stopSyncPoll() {
+  if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+}
+
+// 台账页的同步面板：显示上次同步结果 + 正在同步时的进度条
+function renderSyncPanel(tk) {
+  const el = $('#syncPanel');
+  if (!el) return;
+  stopSyncPoll();
+  el.innerHTML =
+    '<div class="sync-last" id="syncLastLine"></div>' +
+    '<div class="sync-prog hidden" id="syncProg"></div>';
+  updateSyncLastLine();
+  // 进入页面时先探一次：若后台已有同步任务在跑（例如另一台电脑点的），直接接着显示进度
+  api('/api/records/sync-status').then(r => {
+    if (!r || !r.ok) return;
+    state.syncLast = r.last || state.syncLast;
+    updateSyncLastLine();
+    if (r.state && r.state.running) startSyncPoll(tk);
+  }).catch(() => { /* 忽略 */ });
+}
+
+function updateSyncLastLine() {
+  const el = $('#syncLastLine');
+  if (!el) return;
+  const l = state.syncLast || {};
+  el.innerHTML = l.time
+    ? '上次同步：<b>' + esc(l.time) + '</b> · ' + esc(l.result || '')
+    : '上次同步：<span style="color:#94a3b8">尚无记录</span>';
+}
+
+function setSyncProg(st) {
+  const el = $('#syncProg');
+  if (!el) return;
+  el.classList.remove('hidden');
+  const total = st.total || 0;
+  const done = st.done || 0;
+  const remaining = (st.remaining === null || st.remaining === undefined)
+    ? Math.max(0, total - done) : st.remaining;
+  const pct = total > 0 ? Math.min(100, Math.round(done * 100 / total)) : (st.running ? 6 : 100);
+  el.innerHTML =
+    '<div class="sync-head">' + (st.running ? '正在同步材料台账 → 报告收费发放台账…' : '同步结束') + '</div>' +
+    '<div class="sync-bar"><i style="width:' + pct + '%"></i></div>' +
+    '<div class="sync-nums">已同步 <b>' + done + '</b> / 共 <b>' + total + '</b> 条，剩余 <b>' + remaining + '</b> 条' +
+      ((st.added || st.updated || st.removed)
+        ? '（新增 ' + (st.added || 0) + '、更新 ' + (st.updated || 0) + '、清除 ' + (st.removed || 0) + '）' : '') +
+    '</div>' +
+    '<div class="sync-msg">' + esc(st.message || '') + (st.error ? '：' + esc(st.error) : '') + '</div>';
+}
+
+function resetSyncBtn() {
+  const btn = $('#ldSyncNow');
+  if (btn) { btn.disabled = false; btn.textContent = '立即同步'; }
+}
+
+function startSyncPoll(tk) {
+  stopSyncPoll();
+  const tick = async () => {
+    let r;
+    try { r = await api('/api/records/sync-status'); } catch (e) { return; }
+    if (!r || !r.ok) return;
+    const st = r.state || {};
+    if (r.last) state.syncLast = r.last;
+    if (!$('#syncProg')) { stopSyncPoll(); return; }   // 已切换页面，停止轮询
+    setSyncProg(st);
+    if (st.running) return;
+    stopSyncPoll();
+    resetSyncBtn();
+    updateSyncLastLine();
+    if (st.error) toast('同步失败：' + st.error, 'err');
+    else toast(st.message || '同步完成', 'ok');
+    if (st.total) loadLedger(tk);      // 同步有变更时刷新列表
+  };
+  tick();
+  syncTimer = setInterval(tick, 700);
+}
+
 async function syncNow(tk) {
   const btn = $('#ldSyncNow');
-  const oldTxt = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
-  try {
-    const r = await api('/api/records/sync-auto', { method: 'POST', body: {} });
-    if (!r.ok) { toast(r.error, 'err'); return; }
-    toast('同步完成：新增 ' + r.added + ' 条、更新 ' + r.updated + ' 条、清除 ' + r.removed + ' 条', 'ok');
-    loadLedger(tk);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = oldTxt || '立即同步'; }
+  setSyncProg({ running: true, total: 0, done: 0, remaining: 0, message: '正在统计需要同步的记录…' });
+  const r = await api('/api/records/sync-start', { method: 'POST', body: {} });
+  if (!r.ok) {
+    toast(r.error, 'err');
+    resetSyncBtn();
+    const el = $('#syncProg');
+    if (el) el.classList.add('hidden');
+    return;
   }
+  if (!r.started) toast('已有同步任务正在进行，正在显示其进度…', 'warn');
+  startSyncPoll(tk);
+}
+
+/* ------------------------- 系统注册（授权） ------------------------- */
+
+// 顶部提示条：试用即将到期 / 已到期
+function applyLicenseUI() {
+  const L = state.license || {};
+  const bar = $('#licBanner');
+  if (bar) {
+    const soon = !L.registered && (L.trial_left || 0) <= 7;
+    if (L.expired) {
+      bar.className = 'lic-banner danger';
+      bar.textContent = '⚠ ' + (L.message || '试用期已结束') +
+        '，当前仅可查看与导出数据；请由管理员在「系统设置 → 系统注册」中输入注册码完成注册。';
+    } else if (soon) {
+      bar.className = 'lic-banner warn';
+      bar.textContent = '提示：' + (L.message || '') + '，到期后将无法录入数据，请及时完成注册。';
+    } else {
+      bar.className = 'lic-banner hidden';
+      bar.textContent = '';
+    }
+  }
+  if (L.expired && !isViewer() && state.page === 'entry') go('dashboard');
+}
+
+function renderLicenseCard() {
+  const el = $('#licBody');
+  if (!el) return;
+  const L = state.license || {};
+  const badge = L.expired ? '<span class="tag no">已到期</span>'
+    : (L.registered ? '<span class="tag yes">已注册</span>' : '<span class="tag warn">试用中</span>');
+  let h = '<div class="lic-status">' + badge +
+    '<span class="lic-msg">' + esc(L.message || '') + '</span></div>';
+  if (!L.registered) {
+    const left = L.trial_left || 0, all = L.trial_days || 30;
+    const pct = all > 0 ? Math.max(0, Math.min(100, Math.round(left * 100 / all))) : 0;
+    h += '<div class="sync-bar lic-bar"><i style="width:' + pct + '%"></i></div>' +
+      '<div class="filter-hint">免费试用 ' + all + ' 天，自首次启动（' + esc(L.install_date || '') +
+      '）起算，剩余 <b>' + left + '</b> 天。试用到期后仅可查看与导出，需完成注册后才能继续录入。</div>';
+  } else {
+    h += '<div class="form-grid" style="margin-top:12px">' +
+      '<div class="fld2"><label>注册机构名称</label><input type="text" value="' + esc(L.org || '') + '" disabled></div>' +
+      '<div class="fld2"><label>注册类型</label><input type="text" value="' + esc(L.kind_label || '') + '" disabled></div>' +
+      '<div class="fld2"><label>有效期</label><input type="text" value="' +
+        esc(L.kind === 'P' ? '永久有效' : ('至 ' + (L.expire || ''))) + '" disabled></div>' +
+      '<div class="fld2"><label>注册时间</label><input type="text" value="' + esc(L.registered_at || '') + '" disabled></div>' +
+    '</div>' +
+    '<div class="filter-hint">机构名称已与注册码绑定，注册后不可修改；按年注册可在到期前输入新的年度注册码续期。</div>';
+  }
+  h += '<div class="form-grid" style="margin-top:16px">' +
+    '<div class="fld2 span2"><label>机构名称（须与注册码中的机构名称完全一致）</label>' +
+      '<input id="licOrg" type="text" value="' +
+        esc(L.locked ? (L.org || '') : ((state.settings || {}).org_name || '')) + '"' +
+        (L.locked ? ' disabled' : '') + '></div>' +
+    '<div class="fld2 span2"><label>注册码</label>' +
+      '<input id="licCode" type="text" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XX"></div>' +
+  '</div>' +
+  '<div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">' +
+    '<button class="btn btn-primary" id="licActivate">' + (L.registered ? '续期注册' : '立即注册') + '</button>' +
+    '<button class="btn btn-outline" id="licPaste">粘贴注册码</button>' +
+    '<button class="btn btn-outline" id="licContact">联系注册</button>' +
+  '</div>' +
+  '<details style="margin-top:12px"><summary class="lic-sum">如何获得注册码？</summary>' +
+    '<div class="hint-box" style="margin-top:8px">请联系系统提供方，告知<b>机构名称</b>与注册类型（按年注册 / 永久注册）；' +
+    '提供方使用配套的<b>注册机</b>（注册机.bat，双击运行）生成注册码后发回。注册码与机构名称一一对应，' +
+    '输入时机构名称须完全一致（文字、括号、空格均需相同），否则校验不通过。</div>' +
+  '</details>';
+  el.innerHTML = h;
+
+  const btn = $('#licActivate');
+  if (btn) btn.onclick = doActivateLicense;
+  const contact = $('#licContact');
+  if (contact) contact.onclick = openContactQr;
+  const paste = $('#licPaste');
+  if (paste) paste.onclick = async () => {
+    try {
+      const t = await navigator.clipboard.readText();
+      if (t && $('#licCode')) { $('#licCode').value = t.trim(); toast('已粘贴注册码', 'ok'); }
+    } catch (e) { toast('浏览器不允许自动读取剪贴板，请手动粘贴', 'warn'); }
+  };
+}
+
+// 「联系注册」：弹出二维码，扫码联系系统提供方获取与该机构名称对应的注册码
+function openContactQr() {
+  openModal({
+    title: '联系注册',
+    width: 420,
+    bodyHtml:
+      '<div class="qr-box">' +
+        '<img src="./assets/contact_qr.png" alt="联系注册二维码">' +
+        '<div class="qr-cap">扫码联系系统提供方获取注册码</div>' +
+      '</div>' +
+      '<div class="hint-box" style="margin-top:6px">告知提供方<b>机构名称</b>与注册类型' +
+      '（<b>按年注册</b> / <b>永久注册</b>），即可获得专属注册码；' +
+      '提供方也可用配套的「注册机」现场生成。</div>' +
+      '<div class="filter-hint" style="margin-top:8px">注册码与机构名称一一对应，' +
+      '输入时须完全一致；注册完成后机构名称即锁定，不可再修改。</div>',
+    buttons: [{ text: '关闭' }]
+  });
+}
+
+async function doActivateLicense() {
+  const orgEl = $('#licOrg'), codeEl = $('#licCode');
+  const org = orgEl ? orgEl.value.trim() : '';
+  const code = codeEl ? codeEl.value.trim() : '';
+  if (!org) return toast('请填写机构名称', 'warn');
+  if (!code) return toast('请填写注册码', 'warn');
+  const btn = $('#licActivate');
+  if (btn) { btn.disabled = true; btn.textContent = '校验中…'; }
+  const r = await api('/api/license/activate', { method: 'POST', body: { org: org, code: code } });
+  if (btn) { btn.disabled = false; btn.textContent = '立即注册'; }
+  if (!r.ok) return toast(r.error, 'err');
+  state.license = r.license || state.license;
+  await refreshMeta();
+  toast(r.message || '注册成功', 'ok');
+  renderSettings();
 }
 
 /* ------------------------- 台账录入（员工界面） ------------------------- */
 function renderEntry() {
   const contentEl = $('#content');
+  if (!canEdit()) {
+    contentEl.innerHTML = '<div class="card"><div class="empty">当前账号为「员工（查询）」，' +
+      '仅可查看与导出台账，没有录入权限。</div></div>';
+    return;
+  }
   const st = getLedger('materials');
   contentEl.innerHTML =
     '<div class="card">' +
@@ -1608,8 +1916,9 @@ async function renderCategories() {
   const r = await api('/api/categories');
   if (!r.ok) { contentEl.innerHTML = '<div class="empty">' + esc(r.error) + '</div>'; return; }
   let h = '<div class="card"><div class="card-head"><h2>材料台账类别</h2>' +
-    '<span class="sub">类别代码由您自定义（如水泥可填 SN）；导入材料台账时未选择类别的，按委托编号中的类别代码自动归类</span>' +
-    '<span class="spacer"></span><button class="btn btn-primary btn-sm" id="cAdd">+ 新增类别</button></div>' +
+    '<span class="sub">类别代码由您自定义；导入材料台账时未选择类别的，按委托编号中的类别代码自动归类</span>' +
+    '<span class="spacer"></span><button class="btn btn-outline btn-sm" id="cReclassify">按委托编号重新归类</button>' +
+    '<button class="btn btn-primary btn-sm" id="cAdd">+ 新增类别</button></div>' +
     '<div class="card-body" style="padding:0"><table class="mini-table"><thead><tr>' +
     '<th style="width:70px">序号</th><th>类别名称</th><th style="width:120px">类别代码</th><th style="width:110px">状态</th><th style="width:220px">操作</th></tr></thead><tbody>';
   r.categories.forEach((c, i) => {
@@ -1636,7 +1945,35 @@ async function renderCategories() {
               name: $('#ncName', m.mask).value.trim(),
               code: $('#ncCode', m.mask).value.trim().toUpperCase() } });
             if (!rr.ok) return toast(rr.error, 'err');
-            toast('类别已新增', 'ok'); m.close(); await refreshMeta(); renderCategories();
+            const n = rr.reclassified || 0;
+            toast(n ? ('类别已新增，并按委托编号自动归类 ' + n + ' 条历史记录') : '类别已新增', 'ok');
+            m.close(); await refreshMeta(); renderCategories();
+          } }
+      ]
+    });
+  };
+  const btnRe = $('#cReclassify');
+  if (btnRe) btnRe.onclick = () => {
+    const m = openModal({
+      title: '按委托编号重新归类', width: 480,
+      bodyHtml:
+        '<div class="hint-box" style="margin-bottom:12px">补改类别代码后，可把已导入、但类别为空（或归类有误）的材料台账记录，按委托编号中的类别代码重新归入正确类别；报告收费发放台账的类别会同步更新。</div>' +
+        '<label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin-bottom:10px">' +
+          '<input type="radio" name="reScope" value="missing" checked style="margin-top:3px">' +
+          '<span><b>仅补未归类（推荐）</b><br><span style="color:#64748b;font-size:13px">只处理当前类别为空、且能从委托编号识别出类别的记录，不改动已归类记录。</span></span></label>' +
+        '<label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer">' +
+          '<input type="radio" name="reScope" value="all" style="margin-top:3px">' +
+          '<span><b>全部重新计算</b><br><span style="color:#64748b;font-size:13px">对全部材料记录按委托编号重算类别，会覆盖原有类别；识别不出的记录类别保持不变。</span></span></label>',
+      buttons: [
+        { text: '取消', onClick: () => m.close() },
+        { text: '开始重新归类', cls: 'btn-primary', onClick: async () => {
+            const scope = (m.mask.querySelector('input[name="reScope"]:checked') || {}).value || 'missing';
+            const rr = await api('/api/categories/reclassify', { method: 'POST', body: { scope: scope } });
+            if (!rr.ok) return toast(rr.error, 'err');
+            m.close();
+            toast('重新归类完成：扫描 ' + (rr.scanned || 0) + ' 条，归类 ' + (rr.updated || 0) + ' 条' +
+              (rr.still_missing ? '，' + rr.still_missing + ' 条仍无法识别类别' : ''), 'ok');
+            await refreshMeta(); renderCategories();
           } }
       ]
     });
@@ -1655,7 +1992,9 @@ async function renderCategories() {
               name: $('#ecName', m.mask).value.trim(),
               code: $('#ecCode', m.mask).value.trim().toUpperCase() } });
             if (!rr.ok) return toast(rr.error, 'err');
-            toast('已保存', 'ok'); m.close(); await refreshMeta(); renderCategories();
+            const n = rr.reclassified || 0;
+            toast(n ? ('已保存，并按委托编号自动归类 ' + n + ' 条历史记录') : '已保存', 'ok');
+            m.close(); await refreshMeta(); renderCategories();
           } }
       ]
     });
@@ -1818,7 +2157,9 @@ async function renderUsers() {
     '</tr></thead><tbody>';
   r.users.forEach(u => {
     h += '<tr><td>' + u.id + '</td><td><b>' + esc(u.username) + '</b></td><td>' + (esc(u.real_name) || '—') + '</td>' +
-      '<td>' + (u.role === 'admin' ? '<span class="tag warn">管理员</span>' : '<span class="pill">员工</span>') + '</td>' +
+      '<td>' + (u.role === 'admin' ? '<span class="tag warn">管理员</span>'
+                : (u.role === 'viewer' ? '<span class="tag no">员工（查询）</span>'
+                                       : '<span class="pill">员工</span>')) + '</td>' +
       '<td>' + (esc(u.duty) || '—') + '</td>' +
       '<td>' + (esc(u.phone) || '—') + '</td>' +
       '<td>' + (u.enabled ? '<span class="tag yes">启用</span>' : '<span class="pill">停用</span>') + '</td>' +
@@ -1840,8 +2181,10 @@ async function renderUsers() {
         '<div class="fld2" style="margin-top:12px"><label>联系电话</label><input id="uuPhone" type="text" value="' + esc(u ? u.phone : '') + '"></div>' +
         '<div class="fld2" style="margin-top:12px"><label>登录角色</label><select id="uuRole">' +
           '<option value="staff"' + (u && u.role === 'staff' ? ' selected' : '') + '>员工（录入与查询）</option>' +
+          '<option value="viewer"' + (u && u.role === 'viewer' ? ' selected' : '') + '>员工（查询，只能查看与导出）</option>' +
           '<option value="admin"' + (u && u.role === 'admin' ? ' selected' : '') + '>管理员（全部权限）</option>' +
-        '</select></div>' +
+        '</select>' +
+        '<div class="filter-hint">「员工（查询）」为只读账号：可查看、筛选、导出台账，不能新增、修改、删除，也不能执行同步。</div></div>' +
         '<div class="fld2" style="margin-top:12px"><label>岗位角色（用于材料台账人员项目下拉）</label><select id="uuDuty">' +
           '<option value="">未指定</option>' +
           (state.duties || []).map(d => '<option value="' + esc(d) + '"' +
@@ -1918,12 +2261,18 @@ async function renderSettings() {
     $('#chPwd').onclick = openChangePwd;
     return;
   }
+  const licRes = await api('/api/license');
+  if (licRes && licRes.ok) state.license = licRes.license;
+  const lic = state.license || {};
+  const wd = state.webdav || {};
   contentEl.innerHTML =
     '<div class="card"><div class="card-head"><h2>系统设置</h2>' +
       '<span class="sub">机构信息与系统运行参数</span></div>' +
       '<div class="card-body">' +
         '<div class="form-grid">' +
-          '<div class="fld2 span2"><label>机构名称（浏览器标签显示为「机构名称 + 系统名称」）</label><input id="stOrg" type="text" value="' + esc(s.org_name || '') + '"></div>' +
+          '<div class="fld2 span2"><label>机构名称（浏览器标签显示为「机构名称 + 系统名称」）</label>' +
+            '<input id="stOrg" type="text" value="' + esc(s.org_name || '') + '"' + (lic.locked ? ' disabled' : '') + '>' +
+            (lic.locked ? '<div class="filter-hint">已完成系统注册，机构名称与注册码绑定，注册后不可修改。</div>' : '') + '</div>' +
           '<div class="fld2"><label>系统名称</label><input id="stName" type="text" value="' + esc(s.system_name || '') + '"></div>' +
           '<div class="fld2 span2"><label>公司 LOGO / 图标（建议正方形，PNG / JPG / SVG，512KB 以内）</label>' +
             '<div class="logo-box">' +
@@ -1935,8 +2284,11 @@ async function renderSettings() {
               '</div>' +
             '</div>' +
           '</div>' +
-          '<div class="fld2"><label>列表默认每页条数</label><select id="stPageSize">' +
-            [20, 50, 100].map(n => '<option value="' + n + '"' + (String(s.page_size) === String(n) ? ' selected' : '') + '>' + n + ' 条</option>').join('') +
+          '<div class="fld2"><label>列表默认每页条数（操作日志等台账以外的列表）</label><select id="stPageSize">' +
+            [20, 50, 100, 200].map(n => '<option value="' + n + '"' + (String(s.page_size) === String(n) ? ' selected' : '') + '>' + n + ' 条</option>').join('') +
+          '</select></div>' +
+          '<div class="fld2"><label>台账默认每页条数（材料 / 报告 / 不合格台账）</label><select id="stLedgerSize">' +
+            [20, 50, 100, 200].map(n => '<option value="' + n + '"' + (String(s.ledger_page_size) === String(n) ? ' selected' : '') + '>' + n + ' 条</option>').join('') +
           '</select></div>' +
           '<div class="fld2 span2"><label>页脚 / 使用提示</label><textarea id="stFooter">' + esc(s.footer_text || '') + '</textarea></div>' +
         '</div>' +
@@ -1948,26 +2300,67 @@ async function renderSettings() {
           '<button class="btn btn-primary" id="stSave">保存设置</button>' +
           '<button class="btn btn-outline" id="chPwd">修改我的密码</button>' +
           '<button class="btn btn-outline" id="stBackup">备份数据库</button>' +
+          '<button class="btn btn-danger" id="stClear">清空数据库</button>' +
+        '</div>' +
+        '<div style="margin-top:14px">' +
+          '<label class="switch"><input type="checkbox" id="stBackupRemind"' + (s.backup_remind !== '0' ? ' checked' : '') + '> 管理员登录后提醒备份数据库（一天一次）</label>' +
         '</div>' +
       '</div></div>' +
     '<div class="card"><div class="card-head"><h2>关于口令</h2></div><div class="card-body">' +
       '<div class="hint-box">台账记录的执行删除、批量删除（以及开启开关后的批量修改）需要输入口令确认。' +
       '口令为<b>操作当天的日期</b>，格式为 <b>YYYYMMDD</b>：例如今天是 ' + todayStr() + '，口令即为 <b>' +
       todayStr().replace(/-/g, '') + '</b>。口令每天自动变化，无需另行设置。</div>' +
-    '</div></div>';
+    '</div></div>' +
+    '<div class="card"><div class="card-head"><h2>系统注册</h2>' +
+      '<span class="sub">授权状态、免费试用与注册码</span></div>' +
+      '<div class="card-body" id="licBody"></div></div>' +
+    '<div class="card"><div class="card-head"><h2>WebDAV 自动备份</h2>' +
+      '<span class="sub">定时把数据库备份上传到网盘 / NAS（坚果云、群晖、威联通、Nextcloud 等）</span></div>' +
+      '<div class="card-body">' +
+        '<div class="form-grid">' +
+          '<div class="fld2 span2"><label>WebDAV 地址（建议以 / 结尾，如 https://dav.jianguoyun.com/dav/）</label>' +
+            '<input id="wdUrl" type="text" value="' + esc(wd.url || '') + '" placeholder="https://dav.jianguoyun.com/dav/"></div>' +
+          '<div class="fld2"><label>用户名（多数网盘填登录账号 / 邮箱）</label>' +
+            '<input id="wdUser" type="text" value="' + esc(wd.user || '') + '"></div>' +
+          '<div class="fld2"><label>密码 / 应用密码</label>' +
+            '<input id="wdPass" type="password" autocomplete="off" placeholder="' + (wd.has_pass ? '已设置，留空表示不修改' : '未设置') + '"></div>' +
+          '<div class="fld2"><label>远程目录（可留空 = 用根目录，如 ledger-backup）</label>' +
+            '<input id="wdDir" type="text" value="' + esc(wd.dir || '') + '"></div>' +
+          '<div class="fld2"><label>自动备份间隔（小时）</label>' +
+            '<input id="wdInterval" type="number" min="1" max="720" value="' + esc(wd.interval_hours || '24') + '"></div>' +
+          '<div class="fld2"><label>远程保留份数（超出自动删除最旧的）</label>' +
+            '<input id="wdKeep" type="number" min="1" max="100" value="' + esc(wd.keep || '10') + '"></div>' +
+        '</div>' +
+        '<div style="margin-top:16px;display:flex;flex-direction:column;gap:12px">' +
+          '<label class="switch"><input type="checkbox" id="wdEnabled"' + (wd.enabled ? ' checked' : '') + '> 开启定时自动备份</label>' +
+          '<label class="switch"><input type="checkbox" id="wdInsecure"' + (wd.insecure ? ' checked' : '') + '> 忽略 SSL 证书校验（自签名证书的自建 NAS 需要）</label>' +
+        '</div>' +
+        '<div class="hint-box" style="margin-top:14px">上次 WebDAV 备份：' + (wd.last_result ? esc(wd.last_result) : '尚无记录') + '</div>' +
+        '<div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap">' +
+          '<button class="btn btn-primary" id="wdSave">保存 WebDAV 设置</button>' +
+          '<button class="btn btn-outline" id="wdTest">测试连接</button>' +
+          '<button class="btn btn-outline" id="wdNow">立即备份到 WebDAV</button>' +
+          '<button class="btn btn-outline" id="wdClearPass">清除已存密码</button>' +
+        '</div>' +
+        '<div class="filter-hint" style="margin-top:10px">自动备份由系统后台按间隔执行，需保持本窗口（黑色启动窗口）开着；建议先点「测试连接」确认能连通。</div>' +
+      '</div></div>';
 
+  renderLicenseCard();
   $('#stSave').onclick = async () => {
     const r = await api('/api/settings', { method: 'POST', body: { settings: {
       org_name: $('#stOrg').value,
       system_name: $('#stName').value,
       page_size: $('#stPageSize').value,
+      ledger_page_size: $('#stLedgerSize').value,
       footer_text: $('#stFooter').value,
       passcode_for_batch_update: $('#stPcBatch').checked ? '1' : '0',
-      allow_staff_delete: $('#stStaffDel').checked ? '1' : '0'
+      allow_staff_delete: $('#stStaffDel').checked ? '1' : '0',
+      backup_remind: $('#stBackupRemind').checked ? '1' : '0'
     } } });
     if (!r.ok) return toast(r.error, 'err');
     toast('设置已保存', 'ok');
     await refreshMeta();
+    applyLedgerSizeDefault();
   };
   $('#chPwd').onclick = openChangePwd;
   renderLogoPreview(s.logo);
@@ -1996,12 +2389,152 @@ async function renderSettings() {
     renderLogoPreview('');
     toast('图标已移除', 'ok');
   };
-  $('#stBackup').onclick = async () => {
-    const r = await api('/api/backup');
-    if (!r.ok) return toast(r.error, 'err');
-    downloadBase64(r.filename, r.content, r.content_type);
-    toast('数据库备份已下载', 'ok');
+  $('#stBackup').onclick = doQuickBackup;
+  $('#stClear').onclick = openClearDialog;
+
+  // ---- WebDAV 自动备份 ----
+  const saveWebdav = async () => {
+    const st = {
+      webdav_enabled: $('#wdEnabled').checked ? '1' : '0',
+      webdav_url: $('#wdUrl').value.trim(),
+      webdav_user: $('#wdUser').value.trim(),
+      webdav_dir: $('#wdDir').value.trim(),
+      webdav_interval_hours: $('#wdInterval').value || '24',
+      webdav_keep: $('#wdKeep').value || '10',
+      webdav_insecure: $('#wdInsecure').checked ? '1' : '0'
+    };
+    const pass = $('#wdPass').value;
+    if (pass) st.webdav_pass = pass;          // 留空 = 保持已存密码
+    const r = await api('/api/settings', { method: 'POST', body: { settings: st } });
+    if (!r.ok) { toast(r.error, 'err'); return false; }
+    await refreshMeta();
+    return true;
   };
+  $('#wdSave').onclick = async () => {
+    if (!(await saveWebdav())) return;
+    toast('WebDAV 设置已保存', 'ok');
+    renderSettings();
+  };
+  $('#wdTest').onclick = async () => {
+    const r = await api('/api/webdav/test', { method: 'POST', body: {
+      url: $('#wdUrl').value.trim(),
+      user: $('#wdUser').value.trim(),
+      pass: $('#wdPass').value,
+      dir: $('#wdDir').value.trim(),
+      insecure: $('#wdInsecure').checked ? '1' : '0'
+    } });
+    toast(r.ok ? (r.message || '连接成功') : r.error, r.ok ? 'ok' : 'err');
+  };
+  $('#wdNow').onclick = async () => {
+    if (!(await saveWebdav())) return;
+    const r = await api('/api/webdav/backup', { method: 'POST', body: {} });
+    if (!r.ok) return toast(r.error, 'err');
+    toast(r.message || '已上传到 WebDAV', 'ok');
+    renderSettings();
+  };
+  $('#wdClearPass').onclick = async () => {
+    const okGo = await confirmBox('清除 WebDAV 密码', '确定要清除已保存的 WebDAV 密码吗？', '清除', true);
+    if (!okGo) return;
+    const r = await api('/api/settings', { method: 'POST', body: { settings: { webdav_pass: '__CLEAR__' } } });
+    if (!r.ok) return toast(r.error, 'err');
+    toast('已清除 WebDAV 密码', 'ok');
+    await refreshMeta();
+    renderSettings();
+  };
+}
+
+/* ------------------------- 清空数据 / 备份提醒 ------------------------- */
+const CLEAR_TYPES = [
+  { v: 'materials_year', t: '某年度材料台账', needYear: true,
+    note: '仅删除所选年度的材料台账记录；报告收费发放台账会随之自动更新。' },
+  { v: 'nonconforming_year', t: '某年度不合格台账', needYear: true,
+    note: '仅删除所选年度的不合格台账记录。' },
+  { v: 'all_ledgers', t: '清空全部台账',
+    note: '删除材料台账、报告收费发放台账、不合格台账的全部记录（含所有年度）。' },
+  { v: 'categories', t: '清空台账类别',
+    note: '删除全部材料台账类别（含类别代码）；台账记录本身保留。' },
+  { v: 'settings', t: '清空系统设置',
+    note: '把系统设置恢复为初始默认值（含机构名称、LOGO、口令与备份参数）；台账数据保留。' },
+  { v: 'all_data', t: '清空全部数据（恢复出厂）',
+    note: '删除全部台账、类别、项目设置、年份、账号与操作日志，并恢复出厂状态；完成后需重新登录（管理员 admin / admin123）。' }
+];
+
+function openClearDialog() {
+  const m = openModal({
+    title: '清空数据（危险操作 · 共需 3 次确认）', width: 540,
+    bodyHtml:
+      '<div class="hint-box">清空会永久删除数据，<b>无法恢复</b>。建议先点「备份数据库」另存一份。<br>' +
+      '本操作需要确认 3 次：选择内容 → 二次确认 → 输入口令。</div>' +
+      '<div class="fld2" style="margin-top:14px"><label>① 选择要清空的内容</label>' +
+        '<select id="clrScope">' + CLEAR_TYPES.map(x => '<option value="' + x.v + '">' + x.t + '</option>').join('') + '</select></div>' +
+      '<div class="fld2 hidden" id="clrYearWrap" style="margin-top:12px"><label>选择要清空的年度</label>' +
+        '<select id="clrYear">' + state.years.map(y => '<option value="' + y.year + '">' + y.year + ' 年</option>').join('') + '</select></div>' +
+      '<div class="hint-box" id="clrNote" style="margin-top:14px"></div>',
+    buttons: [
+      { text: '取消', onClick: () => m.close() },
+      { text: '继续（第 1 步完成）', cls: 'btn-danger', onClick: () => {
+          const scope = $('#clrScope', m.mask).value;
+          const item = CLEAR_TYPES.filter(x => x.v === scope)[0] || {};
+          const year = item.needYear ? $('#clrYear', m.mask).value : '';
+          m.close();
+          clearConfirm(scope, item, year);
+        } }
+    ]
+  });
+  const sync = () => {
+    const scope = $('#clrScope', m.mask).value;
+    const item = CLEAR_TYPES.filter(x => x.v === scope)[0] || {};
+    $('#clrYearWrap', m.mask).classList.toggle('hidden', !item.needYear);
+    $('#clrNote', m.mask).innerHTML = item.note || '';
+  };
+  $('#clrScope', m.mask).onchange = sync;
+  sync();
+}
+
+async function clearConfirm(scope, item, year) {
+  const label = item.t || scope;
+  const ok2 = await confirmBox('第 2 次确认：' + label,
+    '即将执行「' + label + '」。<br>删除的数据<b>无法恢复</b>，请确认已做好备份。',
+    '我已确认，继续', true);
+  if (!ok2) return toast('已取消，未执行任何操作', 'warn');
+  const pc = await askPasscode('第 3 次确认 · 输入口令',
+    '请输入<b>当天日期</b>作为口令（格式 YYYYMMDD，例如 ' + todayStr().replace(/-/g, '') + '）。');
+  if (pc === null || pc === '') return toast('已取消，未执行任何操作', 'warn');
+  const r = await api('/api/clear', { method: 'POST',
+    body: { scope: scope, year: year, passcode: pc } });
+  if (!r.ok) return toast(r.error, 'err');
+  toast('已执行：' + (r.label || label), 'ok');
+  if (scope === 'all_data') {
+    toast('全部数据已恢复出厂设置，请重新登录', 'warn');
+    setTimeout(() => { Store.token = ''; localStorage.removeItem('ledger_token'); showLogin(); }, 1600);
+    return;
+  }
+  await refreshMeta();
+  go(state.page);
+}
+
+async function doQuickBackup() {
+  const r = await api('/api/backup');
+  if (!r.ok) return toast(r.error, 'err');
+  downloadBase64(r.filename, r.content, r.content_type);
+  toast('数据库备份已下载', 'ok');
+}
+
+async function checkBackupRemind() {
+  const br = state.backupRemind || {};
+  if (!br.due) return;
+  try { await api('/api/backup/remind-ack', { method: 'POST', body: {} }); } catch (e) { /* 忽略 */ }
+  state.backupRemind.due = false;
+  const m = openModal({
+    title: '备份提醒', width: 470,
+    bodyHtml:
+      '<div class="hint-box">检测到今天的数据库还没有备份。<br>台账数据只保存在本机 <b>data/ledger.db</b> 一个文件里，' +
+      '建议每天点一次「备份数据库」下载留档；也可以在「系统设置 → WebDAV 自动备份」里开启自动备份。</div>',
+    buttons: [
+      { text: '知道了', onClick: () => m.close() },
+      { text: '立即备份数据库', cls: 'btn-primary', onClick: () => { doQuickBackup().then(() => m.close()); } }
+    ]
+  });
 }
 
 function openChangePwd() {
@@ -2026,24 +2559,65 @@ function openChangePwd() {
 }
 
 /* ------------------------- 操作日志 ------------------------- */
+let LOG_PAGE = 1;
+let LOG_ROWS = [];
+
 async function renderLogs() {
   const contentEl = $('#content');
   const r = await api('/api/logs', { query: { limit: 300 } });
   if (!r.ok) { contentEl.innerHTML = '<div class="empty">' + esc(r.error) + '</div>'; return; }
+  LOG_ROWS = r.logs || [];
+  LOG_PAGE = 1;
+  drawLogs();
+}
+
+function drawLogs() {
+  const contentEl = $('#content');
+  if (!contentEl) return;                  // 页面已切换
+  const size = listPageSize();
+  const total = LOG_ROWS.length;
+  const pages = Math.max(1, Math.ceil(total / size));
+  if (LOG_PAGE > pages) LOG_PAGE = pages;
+  const base = (LOG_PAGE - 1) * size;
+  const rows = LOG_ROWS.slice(base, base + size);
   let h = '<div class="card"><div class="card-head"><h2>操作日志</h2>' +
-    '<span class="sub">最近 300 条系统操作记录</span></div><div class="card-body" style="padding:0">' +
+    '<span class="sub">按时间倒序，最多保留最近 300 条</span></div><div class="card-body" style="padding:0">' +
     '<table class="mini-table"><thead><tr><th style="width:70px">ID</th><th style="width:140px">操作人</th>' +
     '<th style="width:200px">操作类型</th><th>详情</th><th style="width:180px">时间</th></tr></thead><tbody>';
-  if (!r.logs.length) {
+  if (!rows.length) {
     h += '<tr><td colspan="5"><div class="empty">暂无日志</div></td></tr>';
   } else {
-    r.logs.forEach(l => {
+    rows.forEach(l => {
       h += '<tr><td>' + l.id + '</td><td>' + esc(l.username) + '</td><td>' + esc(l.action) + '</td>' +
         '<td style="color:#64748b">' + (esc(l.detail) || '—') + '</td><td style="font-size:12.5px">' + esc(l.created_at) + '</td></tr>';
     });
   }
-  h += '</tbody></table></div></div>';
+  h += '</tbody></table></div>' +
+    '<div class="pager">共 <b>' + total + '</b> 条<span class="spacer"></span>' +
+    '<span>每页 <b>' + size + '</b> 条（在「系统设置 → 列表默认每页条数」中修改）</span>' +
+    '<button class="btn btn-outline btn-sm" id="lgPrev"' + (LOG_PAGE <= 1 ? ' disabled' : '') + '>上一页</button>' +
+    '<span>第 <b>' + LOG_PAGE + '</b> / ' + pages + ' 页</span>' +
+    '<button class="btn btn-outline btn-sm" id="lgNext"' + (LOG_PAGE >= pages ? ' disabled' : '') + '>下一页</button>' +
+    '<span class="pg-jump">跳至<input id="lgJump" type="number" min="1" max="' + pages + '" value="' + LOG_PAGE + '">页' +
+    '<button class="btn btn-outline btn-sm" id="lgGo">跳转</button></span>' +
+    '</div></div>';
   contentEl.innerHTML = h;
+  const prev = $('#lgPrev');
+  if (prev) prev.onclick = () => { if (LOG_PAGE > 1) { LOG_PAGE--; drawLogs(); } };
+  const next = $('#lgNext');
+  if (next) next.onclick = () => { if (LOG_PAGE < pages) { LOG_PAGE++; drawLogs(); } };
+  const go = () => {
+    const v = parseInt(($('#lgJump') || {}).value, 10);
+    if (!v || v < 1) { toast('请输入要跳转的页码', 'warn'); return; }
+    const p = Math.min(v, pages);
+    if (p === LOG_PAGE) { toast('当前已是第 ' + p + ' 页', 'ok'); return; }
+    LOG_PAGE = p;
+    drawLogs();
+  };
+  const goBtn = $('#lgGo');
+  if (goBtn) goBtn.onclick = go;
+  const jumpInp = $('#lgJump');
+  if (jumpInp) jumpInp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); go(); } };
 }
 
 /* ------------------------- 启动 ------------------------- */
